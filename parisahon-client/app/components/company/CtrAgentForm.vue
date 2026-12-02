@@ -26,6 +26,14 @@
         >
             <h3 class="flex items-center justify-between">
                 <span class="flex items-center gap-3">
+                    <!-- the photo found by «Найти в Telegram и WhatsApp» -->
+                    <BaseAvatar
+                        v-if="avatars[agentKey(agent)]"
+                        :src="avatarSrc(avatars[agentKey(agent)])"
+                        :text="agent.username?.slice(0, 2)"
+                        size="xs"
+                        class="shrink-0"
+                    />
                     Контакт {{ idx + 1 }}
                     <template v-if="agent.id">
                         <!-- the primary contact's phone and email stand in for the company's when it has none -->
@@ -88,8 +96,17 @@
                 name="phone"
                 placeholder="пр.: +998901200000"
                 icon="ph:phone"
-                :classes="{ wrapper: 'w-full mb-3' }"
+                :classes="{ wrapper: 'w-full' }"
             />
+            <!-- Telegram / WhatsApp of this number: the links when known, and the lookup of a saved contact -->
+            <MessengerLookup
+                class="mt-1"
+                :contact-id="agent.id && !agent.new ? agent.id : null"
+                :phone="agent.phone"
+                :telegram="telegramValue(agent)"
+                @found="(result) => onFound(agent, result)"
+            />
+            <div class="mb-3" />
 
             <SimilarClients
                 :name="agent.username"
@@ -100,9 +117,10 @@
                 class="mb-3"
             />
 
-            <!-- FILLERS -->
+            <!-- FILLERS: an empty one is hidden until «Ещё поля» of this contact (a filled or required one shows) -->
             <BaseInput
                 v-for="(filler, fillerIdx) in agent.fillers || []"
+                v-show="fieldShown(agent, filler)"
                 :key="`${agent.id}-${filler.id}`"
                 v-model="filler.value"
                 :classes="{
@@ -111,9 +129,15 @@
                 }"
                 class="mb-3"
                 placeholder="Введите значение"
-                :label="filler.field"
+                :label="filler.field + (filler.is_required ? '*' : '')"
                 :name="`fillers.${filler.id}.${fillerIdx}`"
                 :required="filler.is_required"
+                @input="touched.add(fieldKey(agent, filler))"
+            />
+            <MoreFieldsToggle
+                :count="emptyCount(agent)"
+                :expanded="expandedAgents.has(agentKey(agent))"
+                @update:expanded="(open: boolean) => open ? expandedAgents.add(agentKey(agent)) : expandedAgents.delete(agentKey(agent))"
             />
         </li>
     </ul>
@@ -144,8 +168,42 @@
 
 <script setup lang="ts">
 import SimilarClients from '~/components/company/SimilarClients.vue';
+import MessengerLookup, { type MessengerLookupResult } from '~/components/company/MessengerLookup.vue';
+import MoreFieldsToggle from '~/components/company/MoreFieldsToggle.vue';
+import { isTelegramField } from '~/components/company/cardLayout';
 import type { CtrAgent } from '~/types/ctrAgent';
+import { uploadUrl } from '~/utils/files';
 const ctrAgentsStore = useCtrAgentsStore();
+
+type AgentFiller = CtrAgent['fillers'][number];
+const agentKey = (agent: CtrAgent) => String(agent.id || agent.tempId);
+const fieldKey = (agent: CtrAgent, filler: AgentFiller) => `${agentKey(agent)}-${filler.id}`;
+const filled = (value: unknown) => String(value ?? '').trim() !== '';
+
+// Empty extra fields of a contact («Телефон 2», «Почта 2» …) are hidden until «Ещё поля» of that contact;
+// a filled one, a required one and one being typed into stay
+const expandedAgents = reactive(new Set<string>());
+const touched = reactive(new Set<string>());
+function fieldShown(agent: CtrAgent, filler: AgentFiller) {
+    return expandedAgents.has(agentKey(agent)) || filler.is_required || filled(filler.value) || touched.has(fieldKey(agent, filler));
+}
+function emptyCount(agent: CtrAgent) {
+    return (agent.fillers ?? []).filter((f) => !f.is_required && !filled(f.value) && !touched.has(fieldKey(agent, f))).length;
+}
+
+// «Найти в Telegram и WhatsApp»: the API saves what it found on the contact (the photo, the «Telegram» field
+// when empty); the form shows it too, so a save of the company does not look like it lost it
+const avatars = reactive<Record<string, string>>({});
+const avatarSrc = (path: string) => (/^https?:\/\//.test(path) ? path : uploadUrl(path));
+function telegramValue(agent: CtrAgent) {
+    return (agent.fillers ?? []).find((f) => isTelegramField(f.field))?.value ?? null;
+}
+function onFound(agent: CtrAgent, result: MessengerLookupResult) {
+    if (result.avatar) avatars[agentKey(agent)] = result.avatar;
+    const username = result.telegram?.found ? String(result.telegram.username ?? '').replace(/^@/, '') : '';
+    const field = (agent.fillers ?? []).find((f) => isTelegramField(f.field));
+    if (username && field && !filled(field.value)) field.value = `@${username}`;
+}
 
 const { addCtrAgent, removeCtrAgent } = ctrAgentsStore;
 const { ctrAgents, primaryContactId, removedIds } = storeToRefs(ctrAgentsStore);

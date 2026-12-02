@@ -343,6 +343,7 @@
                     :row-link="dealRoute"
                     class="flex-auto mt-2"
                     id="deals"
+                    column-picker
                 >
                     <template #label="{item}">
                         <span class="font-medium text-muted-900 hover:text-primary-600 hover:underline dark:text-white">{{ item.label || 'Сделка №' + (item.display_id ?? item.id) }}</span>

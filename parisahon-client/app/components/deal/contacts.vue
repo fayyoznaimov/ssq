@@ -7,6 +7,7 @@ import { optional, required, validEmail, validPhone } from '~/utils/validation';
 import { uploadUrl } from '~/utils/files';
 
 import CompanyAutocomplete from './company-autocomplete.vue';
+import MoreFieldsToggle from '~/components/company/MoreFieldsToggle.vue';
 
 const props = defineProps<{
   deal: Deal;
@@ -25,6 +26,19 @@ const { deal } = toRefs(props);
 const openContact = ref();
 const selectedContact = ref<Partial<UserContact>>({ name: '' });
 const resetKey = ref(1);
+
+// empty extra fields of a contact are hidden until its «Ещё поля»; a filled, required or typed-in one shows
+const expandedContacts = reactive(new Set<number>());
+const touchedFields = reactive(new Set<string>());
+const isFilled = (value: unknown) => String(value ?? '').trim() !== '';
+const contactFieldKey = (contact: { id: number }, filler: any, idx: number) => `${contact.id}-${filler.filler?.id}-${idx}`;
+function contactFieldShown(contact: { id: number }, filler: any, idx: number) {
+    return expandedContacts.has(contact.id) || !!filler.filler?.is_required || isFilled(filler.value) || touchedFields.has(contactFieldKey(contact, filler, idx));
+}
+function contactEmptyCount(contact: { id: number; user_fillers?: any[] }) {
+    return (contact.user_fillers ?? []).filter((f: any, idx: number) => !f.filler?.is_required && !isFilled(f.value)
+        && !touchedFields.has(contactFieldKey(contact, f, idx))).length;
+}
 
 // The API needs the name and the company of a contact; e-mail and phone only when they are given
 // (a client from a messenger often has no e-mail). The company of the deal is offered first.
@@ -206,9 +220,11 @@ watchEffect(() => {
                                 v-model="contact.phone"
                             />
                             <ul class="flex flex-col">
+                                <!-- an empty extra field is hidden until «Ещё поля» of this contact (only hidden: it stays in the form) -->
                                 <li
                                     class="flex items-end gap-2"
                                     v-for="(filler, idx) in contact.user_fillers"
+                                    v-show="contactFieldShown(contact, filler, idx)"
                                 >
                                     <input type="hidden" name="fillers" :value="filler.id" />
                                     <input v-if="filler.new" type="hidden" :name="`fillers.${filler.id}.${idx}.new`" value="new" />
@@ -218,6 +234,7 @@ watchEffect(() => {
                                         :label="filler.filler.field"
                                         v-model="filler.value"
                                         :name="`fillers.${filler.id}.${idx}`"
+                                        @input="touchedFields.add(contactFieldKey(contact, filler, idx))"
                                     >
                                         <template #action>
                                             <BaseButtonIcon
@@ -231,6 +248,12 @@ watchEffect(() => {
                                     </BaseInput>
                                 </li>
                             </ul>
+                            <MoreFieldsToggle
+                                class="mt-1"
+                                :count="contactEmptyCount(contact)"
+                                :expanded="expandedContacts.has(contact.id)"
+                                @update:expanded="(open: boolean) => open ? expandedContacts.add(contact.id) : expandedContacts.delete(contact.id)"
+                            />
                             <CompanyAutocomplete
                                 :contacts="contacts"
                                 :contacts-loading="contactsLoading"

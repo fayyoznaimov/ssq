@@ -1248,8 +1248,14 @@ def main():
           'v-if="currentUser?.role === UserRole.Admin"' in tasks_vue[:tasks_vue.index("Управление типами задач")])
     contact_vue = client_file(os.path.join("pages", "lists", "contacts", "[id].vue"))
     product_vue = client_file(os.path.join("pages", "lists", "products", "[id].vue"))
-    check("client: 'Добавить поле' (a new custom field) is shown to admin only on the contact and product pages",
-          contact_vue.count('v-if="currentUser?.role === UserRole.Admin"') >= 1 and product_vue.count('v-if="currentUser?.role === UserRole.Admin"') >= 1)
+    # field management left the cards (owner, 2026-12-02): it lives on /settings/fields (subject Settings = admin only);
+    # the contact card only links there for an admin; the product page still adds fields for an admin
+    fields_vue = client_file(os.path.join("pages", "settings", "fields.vue"))
+    fields_cmp = client_file(os.path.join("components", "company", "FieldsSettings.vue"))
+    check("client: custom fields are managed on /settings/fields (admin only), the contact card only links there for an admin",
+          'subject: "Settings"' in fields_vue and "Добавить поле" in fields_cmp
+          and "Настроить поля" in contact_vue and "Добавить поле" not in contact_vue
+          and product_vue.count('v-if="currentUser?.role === UserRole.Admin"') >= 1)
 
     db_rules_checks(admin_id, agent["id"], task_type_id, stage_id)
 

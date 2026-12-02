@@ -489,7 +489,10 @@ async def resolve_phone(request: phone_lookup.PhoneLookup, send_results) -> None
             answer = {"ok": False, "status": 502, "message": "Не удалось проверить номер в Telegram"}
         if answer.get("ok"):
             tg_id = answer["result"].get("tg_id")
-            listener_logger.info(f"[{ctx.name}] resolve {masked}: {'tg ' + str(tg_id) if tg_id else 'no Telegram'}")
+            listener_logger.info(f"[{ctx.name}] resolve {masked}: {'tg ' + str(tg_id) if tg_id else 'no Telegram'}"
+                                 f"{' (forget)' if getattr(request, 'forget', False) else ''}")
+            if answer["result"].get("forgotten") is False:
+                listener_logger.warning(f"[{ctx.name}] resolve {masked}: the imported number could not be deleted again")
         else:
             listener_logger.warning(f"[{ctx.name}] resolve {masked}: {answer.get('status')} {answer.get('message')}")
     if time.time() > request.deadline:

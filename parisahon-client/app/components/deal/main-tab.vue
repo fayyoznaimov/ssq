@@ -55,8 +55,10 @@
                         <input type="hidden" form="deal-form" name="agent[id]" v-model="deal.agent.id">
                         <BaseInput label="Ответственный" form="deal-form" name="agent" v-model="deal.agent.username" readonly />
                     </template>
-                    <ul class="flex flex-col">
-                        <li class="flex items-end gap-2" v-for="(filler, idx) in deal.deal_fillers">
+                    <!-- an empty extra field is hidden until «Ещё поля» (only hidden: its inputs stay in the form);
+                         a filled, required or typed-in one shows -->
+                    <ul class="flex flex-col" data-fields>
+                        <li class="flex items-end gap-2" v-for="(filler, idx) in deal.deal_fillers" v-show="dealFields.isShown(valueKey(filler), filler.value, filler.filler?.is_required)">
                             <input form="deal-form" type="hidden" name="fillers" :value="filler.id">
                             <input v-if="filler.new" type="hidden" :name="`fillers.${filler.id}.${idx}.new`" value="new" form="deal-form" />
                             <input type="hidden" :name="`fillers.${filler.id}.${idx}.tempId`" :value="filler.filler.id" form="deal-form">
@@ -69,7 +71,7 @@
                                 :required="filler.filler.is_required"
                                 :error="errors[filler.filler.id]"
                                 :key="filler.id"
-                                @input="(e: Event) => onChange(String(filler.filler.id), (e.target as HTMLInputElement).value)"
+                                @input="(e: Event) => { dealFields.touch(valueKey(filler)); onChange(String(filler.filler.id), (e.target as HTMLInputElement).value) }"
                             >
                                 <template #action>
                                     <BaseButtonIcon v-if="false" rounded="md">
@@ -79,6 +81,11 @@
                             </BaseInput>
                         </li>
                     </ul>
+                    <MoreFieldsToggle
+                        :expanded="dealFieldsExpanded"
+                        :count="dealFieldsEmpty"
+                        @update:expanded="(open: boolean) => { dealFields.expanded.value = open }"
+                    />
                 </div>
             </section>
             <Contacts
@@ -118,7 +125,7 @@
                     :error="errors.companyPhone"
                 />
                 <ul class="flex flex-col">
-                    <li class="flex items-end gap-2" v-for="(filler, idx) in deal.company?.company_fillers">
+                    <li class="flex items-end gap-2" v-for="(filler, idx) in deal.company?.company_fillers" v-show="companyFields.isShown(valueKey(filler), filler.value, companyFillerRequired(filler.filler.id))">
                         <input type="hidden" name="company_fillers" :value="filler.id" form="deal-form">
                         <input type="hidden" :name="`company_fillers.${filler.id}.${idx}.tempId`" :value="filler.filler.id" form="deal-form">
                         <input v-if="filler.new" type="hidden" :name="`company_fillers.${filler.id}.${idx}.new`" value="new" form="deal-form">
@@ -131,7 +138,7 @@
                             :required="companyFillerRequired(filler.filler.id)"
                             :error="errors[filler.filler.id]"
                             :key="filler.id"
-                            @input="(e: Event) => onChange(String(filler.filler.id), (e.target as HTMLInputElement).value)"
+                            @input="(e: Event) => { companyFields.touch(valueKey(filler)); onChange(String(filler.filler.id), (e.target as HTMLInputElement).value) }"
                         >
                             <template #action>
                                 <BaseButtonIcon v-if="false" class="hidden" rounded="md" @click="() => deal.company.company_fillers.splice(idx + 1, 0, {...filler, id: filler.filler.id, value: '', new: true})">
@@ -141,6 +148,12 @@
                         </BaseInput>
                     </li>
                 </ul>
+                <MoreFieldsToggle
+                    :expanded="companyFieldsExpanded"
+                    @update:expanded="(open: boolean) => { companyFields.expanded.value = open }"
+                    class="mt-2"
+                    :count="companyFieldsEmpty"
+                />
             </section>
         </div>
         <!-- always at hand: stuck to the bottom of the column (PC) or of the screen (phone) -->
@@ -179,6 +192,8 @@ import { optional, required, type Schema, validEmail, validPhone, when } from '~
 
 import CompanyAutocomplete from './company-autocomplete.vue';
 import Contacts from './contacts.vue';
+import MoreFieldsToggle from '~/components/company/MoreFieldsToggle.vue';
+import { useEmptyFields } from '~/components/company/cardLayout';
 import Products from './products.vue';
 
 const props = defineProps<{
@@ -244,6 +259,19 @@ const schema: Schema<string> = {
 const { validate, onChange, errors } = useValidation(schema);
 
 const rootRef = ref<HTMLElement>();
+
+// empty extra fields of the deal and of its company are hidden until «Ещё поля» (cardLayout.ts)
+const dealFields = useEmptyFields();
+const companyFields = useEmptyFields();
+const dealFieldsExpanded = dealFields.expanded;
+const companyFieldsExpanded = companyFields.expanded;
+const valueKey = (filler: any) => String(filler.tempId ?? `v${filler.id}`);
+const dealFieldsEmpty = computed(() => dealFields.emptyCount((deal.value.deal_fillers ?? []).map((f: any) => ({
+    key: valueKey(f), value: f.value, required: f.filler?.is_required,
+}))));
+const companyFieldsEmpty = computed(() => companyFields.emptyCount(((deal.value.company as any)?.company_fillers ?? []).map((f: any) => ({
+    key: valueKey(f), value: f.value, required: companyFillerRequired(f.filler?.id ?? 0),
+}))));
 
 const trim = (value: unknown) => String(value ?? '').trim();
 

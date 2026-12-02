@@ -233,6 +233,7 @@
         <div class="relative overflow-x-auto">
             <BaseTable
                 id="contacts"
+                column-picker
                 v-model:sort-by="sortBy"
                 :columns="columns"
                 :data="contacts.data"

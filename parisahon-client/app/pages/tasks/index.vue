@@ -38,6 +38,7 @@
                     :loading="tasksLoading"
                     class="flex-auto"
                     id="tasks"
+                    column-picker
                 >
                     <!-- the deadline; an overdue one says by how much (only this cell is red, not the row) -->
                     <template #end_time="{item}">

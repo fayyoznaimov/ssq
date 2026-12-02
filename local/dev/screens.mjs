@@ -42,6 +42,11 @@ try {
   for (const size of sizes) {
     const ctx = await browser.newContext({ viewport: { width: size.width, height: size.height }, isMobile: !!size.isMobile, colorScheme: 'dark' });
     await ctx.addInitScript((t) => localStorage.setItem('token', t), token);
+    // SCREEN_STORAGE: more localStorage entries before the page starts, a JSON object of strings
+    // (a user's choice kept in the browser, e.g. {"companies-hidden-columns": "[\"email\"]"})
+    if (process.env.SCREEN_STORAGE) {
+      await ctx.addInitScript((items) => { for (const [k, v] of Object.entries(items)) localStorage.setItem(k, v); }, JSON.parse(process.env.SCREEN_STORAGE));
+    }
     const page = await ctx.newPage();
     const errors = [];
     const consoleErrors = [];

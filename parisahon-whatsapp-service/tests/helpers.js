@@ -45,6 +45,7 @@ export function testConfig(dir, more = {}) {
     }),
     startWaitMs: 2000,
     qrTimeoutMs: 60000,
+    resolveGapMs: 0, // the spacing of POST /resolve has its own test (photos.test.js)
     ...more,
   }
 }

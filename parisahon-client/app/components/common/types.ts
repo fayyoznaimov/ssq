@@ -29,6 +29,8 @@ export interface Column<T = any> {
     // the row as a card on a phone (BaseTable, below 640 px): 'title' — the heading of the card (default: the first column),
     // 'show' — a line «label: value» (default), 'hide' — not on the card
     mobile?: 'title' | 'show' | 'hide';
+    // false: the «Колонки» picker of BaseTable cannot hide it (the name of the row and the buttons never can)
+    hideable?: boolean;
     headerStyle?: Record<string, any>;
     style?: {
         overwrite?: boolean; // if true will overwrite any default styles

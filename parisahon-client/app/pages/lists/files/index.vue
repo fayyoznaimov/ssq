@@ -81,6 +81,7 @@
                 :loading="filesLoading"
                 class="flex-auto"
                 id="files"
+                column-picker
             >
                 <template #name="{item}: {item: MyFile}">
                     <div class="flex items-center justify-between gap-2 min-w-0">

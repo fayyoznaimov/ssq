@@ -1,23 +1,47 @@
 <template>
     <!-- phone: one column — the client, then the conversation (what a manager opens the deal for),
          then the deal's fields; from lg: client + fields on the left (4), the history on the right (8) -->
-    <div class="grid grid-cols-12 gap-x-0 gap-y-6 lg:gap-x-8 lg:gap-y-0 lg:grid-rows-[auto_minmax(0,1fr)] lg:h-[calc(100vh-6.4rem)]">
-        <section class="order-1 col-span-12 lg:col-span-4 lg:row-start-1 min-w-0">
-            <!-- the name is the field «Название сделки» of the form (main-tab.vue); the heading only shows it -->
-            <BaseHeading size="lg" as="h1" class="break-words">{{ dealTitle }}</BaseHeading>
-            <!-- №, the stage and days in it, the source, «клиент ждёт ответа», the reason of a loss (components/history) -->
-            <DealHeader v-if="route.params.id" :summary="summary" class="mt-1" @ask-lost="askLost" />
-            <ClientBlock v-if="route.params.id" :deal-id="route.params.id as string" class="mt-3 mb-2" />
+    <!-- from lg a row: the left column (a third: the head, then the tabs), the fold button on the border, the
+         history. The left column folds to a rail of tab icons and the head to one line (this browser, cardLayout.ts);
+         on a phone the left column is no box of its own (display: contents): its parts are cells of the grid -->
+    <div
+        class="grid grid-cols-12 gap-x-0 gap-y-6 lg:flex lg:h-[calc(100vh-6.4rem)]"
+        :class="route.params.id ? 'lg:gap-0' : 'lg:gap-8'"
+    >
+        <div
+            class="contents lg:w-1/3 lg:shrink-0 lg:flex-col lg:min-h-0"
+            :class="panelFolded ? 'lg:hidden' : 'lg:flex'"
+            data-card-panel
+        >
+        <section class="order-1 col-span-12 min-w-0 lg:order-none lg:shrink-0 lg:pb-2">
+            <DealSlimHeader
+                v-if="route.params.id && headerCollapsed"
+                :title="dealTitle"
+                :summary="summary"
+                data-card-header="collapsed"
+            >
+                <CardHeaderToggle :collapsed="true" @toggle="toggleHeader(false)" />
+            </DealSlimHeader>
+            <div v-else data-card-header="open">
+                <div class="flex items-start gap-2">
+                    <!-- the name is the field «Название сделки» of the form (main-tab.vue); the heading only shows it -->
+                    <BaseHeading size="lg" as="h1" class="min-w-0 flex-1 break-words">{{ dealTitle }}</BaseHeading>
+                    <CardHeaderToggle v-if="route.params.id" :collapsed="false" @toggle="toggleHeader(true)" />
+                </div>
+                <!-- №, the stage and days in it, the source, «клиент ждёт ответа», the reason of a loss (components/history) -->
+                <DealHeader v-if="route.params.id" :summary="summary" class="mt-1" @ask-lost="askLost" />
+                <ClientBlock v-if="route.params.id" :deal-id="route.params.id as string" class="mt-3 mb-2" />
+            </div>
         </section>
         <!-- from lg the column scrolls by itself (a visible scrollbar), «Сохранить» stays at its bottom;
              phone: a new deal starts with its fields, a saved one with its conversation -->
         <section
-            class="col-span-12 lg:col-span-4 lg:row-start-2 lg:order-2 lg:min-h-0 lg:overflow-y-auto rounded-md min-w-0"
+            class="col-span-12 lg:order-none lg:flex-1 lg:min-h-0 lg:overflow-y-auto rounded-md min-w-0"
             :class="route.params.id ? 'order-3' : 'order-2'"
         >
             <BaseTabs
+                v-model="activeTab"
                 rounded="lg"
-                model-value="main"
                 :tabs="tabs"
             >
                 <template #tab="{ activeValue }">
@@ -36,12 +60,31 @@
                 </template>
             </BaseTabs>
         </section>
+        </div>
+        <CardRail
+            v-if="panelFolded"
+            :tabs="tabs"
+            :active="activeTab"
+            @select="openTab"
+        />
+        <CardPanelToggle
+            v-if="route.params.id"
+            :collapsed="panelFolded"
+            @toggle="togglePanel()"
+        />
         <!-- from lg the history takes the height of the screen next to the form and scrolls by itself (it was
              a box of at most 40rem); a phone: full width, the composer under it -->
         <section
-            class="lg:order-3 col-span-12 lg:col-span-8 lg:col-start-5 lg:row-start-1 lg:row-span-2 flex flex-col min-w-0 lg:min-h-0"
+            class="lg:order-none col-span-12 flex flex-col min-w-0 lg:flex-1 lg:min-h-0"
             :class="route.params.id ? 'order-2' : 'order-3'"
         >
+            <!-- the left panel is folded: the deal is still named above its history -->
+            <DealSlimHeader
+                v-if="panelFolded"
+                class="mb-2 hidden shrink-0 lg:flex"
+                :title="dealTitle"
+                :summary="summary"
+            />
             <EventsList
                 v-model:filters="historyFilters"
                 v-model:scope="historyScope"
@@ -191,6 +234,11 @@ import { promiseResult } from '~/utils/result';
 
 import MessengerComposerStatus from '~/components/whatsapp/MessengerComposerStatus.vue';
 import ClientBlock from './ClientBlock.vue';
+import DealSlimHeader from './DealSlimHeader.vue';
+import CardHeaderToggle from '~/components/company/CardHeaderToggle.vue';
+import CardPanelToggle from '~/components/company/CardPanelToggle.vue';
+import CardRail from '~/components/company/CardRail.vue';
+import { useCardLayout } from '~/components/company/cardLayout';
 import FilesTab from './files-tab.vue';
 import CardHistory from '~/components/audit/CardHistory.vue';
 import MainTab from './main-tab.vue';
@@ -256,6 +304,17 @@ const task = ref<Partial<Task>>({
     created_at: new Date().toISOString(),
     allDay: false
 });
+
+// the tab of the left column (the rail of a folded column opens one)
+const activeTab = ref('main');
+// the left column folded to a rail and the head folded to one line (this browser, every deal card);
+// a new deal is always shown whole
+const { panelCollapsed, headerCollapsed, togglePanel, toggleHeader } = useCardLayout('deal');
+const panelFolded = computed(() => !!route.params.id && panelCollapsed.value);
+function openTab(value: string) {
+    activeTab.value = value;
+    togglePanel(false);
+}
 
 const tabs = computed(() => {
     let tabs = [{label: 'Основные', value: 'main'}];

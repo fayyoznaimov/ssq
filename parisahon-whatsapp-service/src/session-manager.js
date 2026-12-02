@@ -666,7 +666,12 @@ export class SessionManager {
 
   // ---------------------------------------------------------------- resolve
 
-  /** POST /resolve: does this number have WhatsApp (asked through the manager's session), and its picture. */
+  /**
+   * POST /resolve: does this number have WhatsApp (asked through the manager's session), and its picture.
+   * WhatsApp restricts accounts that check many numbers: the lookups of one session run one at a time,
+   * config.resolveGapMs apart, at most config.resolvePerHour an hour (429 'too many lookups' with
+   * retry_after, nothing asked); WhatsApp's own refusal (rate-overlimit) is 429 'rate limited'.
+   */
   async resolve({ userId, phone }) {
     const digits = phoneDigits(phone)
     if (!digits) throw new ServiceError(400, 'bad phone', 'Неверный номер телефона')
@@ -674,17 +679,56 @@ export class SessionManager {
     if (!s || s.status !== 'connected' || !s.sock) {
       throw new ServiceError(400, 'not connected', 'Ваш WhatsApp не подключён (Профиль → WhatsApp)')
     }
-    const sock = s.sock
-    let found
-    try {
-      ;[found] = (await sock.onWhatsApp(digits)) || []
-    } catch (error) {
-      throw new ServiceError(502, 'whatsapp error', `WhatsApp не ответил: ${error.message}`)
+    return this.spaced(userId, async () => {
+      const current = this.sessions.get(userId)
+      if (!current || current.status !== 'connected' || !current.sock) {
+        throw new ServiceError(400, 'not connected', 'Ваш WhatsApp не подключён (Профиль → WhatsApp)')
+      }
+      const sock = current.sock
+      let found
+      try {
+        ;[found] = (await sock.onWhatsApp(digits)) || []
+      } catch (error) {
+        const code = Number(error?.data) || error?.output?.statusCode
+        if (code === 429 || /rate-overlimit/i.test(String(error?.message))) {
+          throw new ServiceError(429, 'rate limited', 'WhatsApp временно ограничил проверку номеров, повторите позже', { retry_after: 600 })
+        }
+        throw new ServiceError(502, 'whatsapp error', `WhatsApp не ответил: ${error.message}`)
+      }
+      if (!found?.exists || !found.jid) return { wa_id: null, photo: null }
+      const waId = jidNormalizedUser(found.jid)
+      const photo = this.photos ? await this.photos.current(sock, waId).catch(() => null) : null
+      return { wa_id: waId, photo: photo || null }
+    })
+  }
+
+  /** Runs a lookup of the user's session after the previous one, at least resolveGapMs later; counts it for the hour. */
+  spaced(userId, fn) {
+    this.resolveState ??= new Map()
+    let state = this.resolveState.get(userId)
+    if (!state) this.resolveState.set(userId, (state = { times: [], last: 0, chain: Promise.resolve() }))
+    const hour = 3600 * 1000
+    const now = Date.now()
+    state.times = state.times.filter((t) => now - t < hour)
+    const cap = this.config?.resolvePerHour ?? 60
+    if (state.times.length >= cap) {
+      const retry = Math.max(1, Math.ceil((state.times[0] + hour - now) / 1000))
+      throw new ServiceError(429, 'too many lookups',
+        `Слишком много проверок номеров через этот WhatsApp за час, повторите через ${Math.ceil(retry / 60)} мин`, { retry_after: retry })
     }
-    if (!found?.exists || !found.jid) return { wa_id: null, photo: null }
-    const waId = jidNormalizedUser(found.jid)
-    const photo = this.photos ? await this.photos.current(sock, waId).catch(() => null) : null
-    return { wa_id: waId, photo: photo || null }
+    state.times.push(now)
+    const gap = this.config?.resolveGapMs ?? 1500
+    const run = state.chain.then(async () => {
+      const wait = state.last + gap - Date.now()
+      if (wait > 0) await new Promise((r) => setTimeout(r, wait))
+      try {
+        return await fn()
+      } finally {
+        state.last = Date.now()
+      }
+    })
+    state.chain = run.catch(() => {})
+    return run
   }
 
   // ---------------------------------------------------------------- outgoing

@@ -1,8 +1,137 @@
 <template>
-    <!-- one column on a phone (the card, then the history), 4 + 8 from lg -->
-    <div class="grid grid-cols-12 gap-x-0 gap-y-6 lg:gap-8 px-4 lg:px-10 lg:h-[calc(100vh-6.4rem)]">
-        <section class="col-span-12 lg:col-span-4 rounded-md min-w-0">
-            <BaseTabs 
+    <div class="flex flex-col gap-4 px-4 lg:px-10 lg:h-[calc(100vh-6.4rem)]">
+        <!-- the head of a saved contact: photo, name, company, how to reach them (phone, Telegram, WhatsApp);
+             it folds to one slim line (remembered in this browser, cardLayout.ts) -->
+        <BaseCard
+            v-if="contact.id && headerCollapsed"
+            class="shrink-0 flex items-center gap-3 px-4 py-1.5 min-w-0"
+            data-card-header="collapsed"
+        >
+            <BaseAvatar
+                :src="avatarSrc || undefined"
+                :text="contact.username?.slice(0, 2)"
+                size="xxs"
+                class="shrink-0 bg-primary-400 text-white"
+            />
+            <span class="truncate text-sm font-semibold text-muted-800 dark:text-white">{{ contact.username }}</span>
+            <span
+                v-if="contact.company"
+                class="hidden truncate text-xs text-muted-500 sm:inline dark:text-muted-400"
+            >{{ contact.company.name }}</span>
+            <a
+                v-if="contact.phone"
+                :href="`tel:${telOf(contact.phone)}`"
+                class="ms-auto shrink-0 inline-flex items-center gap-1 text-xs text-primary-600 hover:underline dark:text-primary-300"
+            >
+                <Icon
+                    name="ph:phone"
+                    class="size-3.5"
+                />{{ contact.phone }}
+            </a>
+            <CardHeaderToggle
+                :collapsed="true"
+                :class="contact.phone ? '' : 'ms-auto'"
+                @toggle="toggleHeader(false)"
+            />
+        </BaseCard>
+        <BaseCard
+            v-else-if="contact.id"
+            class="shrink-0 flex flex-col gap-2 p-4 lg:flex-row lg:items-center lg:justify-between"
+            data-card-header="open"
+        >
+            <div class="flex items-start gap-3 min-w-0">
+                <NuxtLink
+                    to="/lists/contacts"
+                    class="lg:hidden mt-0.5 shrink-0 text-muted-500 hover:text-primary-500"
+                    title="К списку контактов"
+                >
+                    <Icon
+                        name="ph:arrow-left"
+                        class="size-5"
+                    />
+                </NuxtLink>
+                <BaseAvatar
+                    :src="avatarSrc || undefined"
+                    :text="contact.username?.slice(0, 2)"
+                    size="sm"
+                    class="shrink-0 bg-primary-400 text-white"
+                    data-contact-avatar
+                />
+                <div class="min-w-0 flex-1">
+                    <h1 class="text-lg font-semibold text-muted-800 dark:text-white break-words">
+                        {{ contact.username }}
+                    </h1>
+                    <p class="text-xs text-muted-500 dark:text-muted-400">
+                        <NuxtLink
+                            v-if="contact.company"
+                            :to="`/lists/companies/${contact.company.id}`"
+                            class="inline-flex items-center gap-1 hover:text-primary-500 hover:underline"
+                        >
+                            <Icon
+                                name="ph:buildings"
+                                class="size-3.5"
+                            />{{ contact.company.name }}
+                        </NuxtLink>
+                        <template v-else>
+                            Без компании
+                        </template>
+                    </p>
+                </div>
+                <CardHeaderToggle
+                    class="lg:hidden"
+                    :collapsed="false"
+                    @toggle="toggleHeader(true)"
+                />
+            </div>
+            <div class="flex flex-col gap-1 lg:items-end">
+                <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm">
+                    <a
+                        v-if="contact.phone"
+                        :href="`tel:${telOf(contact.phone)}`"
+                        class="inline-flex items-center gap-1 text-primary-600 hover:underline dark:text-primary-300"
+                    >
+                        <Icon
+                            name="ph:phone"
+                            class="size-4"
+                        />{{ contact.phone }}
+                    </a>
+                    <a
+                        v-if="contact.email"
+                        :href="`mailto:${contact.email}`"
+                        class="inline-flex items-center gap-1 text-primary-600 hover:underline dark:text-primary-300 break-all"
+                    >
+                        <Icon
+                            name="ph:envelope"
+                            class="size-4"
+                        />{{ contact.email }}
+                    </a>
+                    <CardHeaderToggle
+                        class="hidden lg:flex"
+                        :collapsed="false"
+                        @toggle="toggleHeader(true)"
+                    />
+                </div>
+                <MessengerLookup
+                    :contact-id="contact.id"
+                    :phone="contact.phone"
+                    :telegram="telegramValue"
+                    :whatsapp="!!contact.wa_id"
+                    @found="onMessengerFound"
+                />
+            </div>
+        </BaseCard>
+        <!-- one column on a phone (the card, then the history); from lg a row: the card (a third), the fold button
+             on the border, the history. Folded, the card is a rail of tab icons (only hidden: what was typed stays) -->
+        <div
+            class="grid grid-cols-12 gap-x-0 gap-y-6 lg:flex lg:flex-1 lg:min-h-0"
+            :class="contact.id ? 'lg:gap-0' : 'lg:gap-8'"
+        >
+        <section
+            class="col-span-12 rounded-md min-w-0 lg:h-full lg:w-1/3 lg:shrink-0 lg:overflow-y-auto lg:pe-2"
+            :class="panelFolded ? 'lg:hidden' : ''"
+            data-card-panel
+        >
+            <BaseTabs
                 v-model="activeTab"
                 :tabs="contactTabs"
             >
@@ -67,9 +196,15 @@
                             {{ contact.company ? `Контакт перейдёт в «${contact.company.name}»` : "Контакт будет отвязан от компании" }}:
                             это попадёт в историю его сделок.
                         </p>
-                        <ul class="flex flex-col gap-3">
+                        <!-- the values of the extra fields; an empty one is hidden until «Ещё поля» (only hidden: its
+                             inputs stay in the form). The fields are set up in Настройки → Поля карточек. -->
+                        <ul
+                            class="flex flex-col gap-3"
+                            data-fields
+                        >
                             <li
                                 v-for="(filler, idx) in contact.user_fillers"
+                                v-show="fieldShown(valueKey(filler), filler.value, filler.filler?.is_required)"
                                 class="flex items-end gap-2"
                             >
                                 <input
@@ -96,7 +231,7 @@
                                     :name="`fillers.${filler.id}.${idx}`"
                                     :required="filler.filler.is_required"
                                     :error="errors[filler.tempId]"
-                                    @input="(e: Event) => onChange(filler.tempId, (e.target as HTMLInputElement).value)"
+                                    @input="(e: Event) => { touchField(valueKey(filler)); onChange(filler.tempId, (e.target as HTMLInputElement).value) }"
                                 >
                                     <template #action>
                                         <BaseButtonIcon
@@ -112,6 +247,27 @@
                                 </BaseInput>
                             </li>
                         </ul>
+                        <div
+                            v-if="emptyFieldCount || isAdmin"
+                            class="flex flex-wrap items-center justify-between gap-2"
+                        >
+                            <MoreFieldsToggle
+                                :expanded="fieldsExpanded"
+                                :count="emptyFieldCount"
+                                @update:expanded="showEmptyFields"
+                            />
+                            <NuxtLink
+                                v-if="isAdmin"
+                                to="/settings/fields?target=user"
+                                class="ms-auto inline-flex items-center gap-1 text-xs text-muted-500 underline-offset-2 hover:text-primary-500 hover:underline dark:text-muted-400"
+                                data-fields-settings
+                            >
+                                <Icon
+                                    name="ph:gear-six"
+                                    class="size-3.5"
+                                /> Настроить поля
+                            </NuxtLink>
+                        </div>
                         <!--  ACTIONS: «Сохранить» first; «Объединить» and «Удалить» apart, small, and they ask  -->
                         <div class="flex flex-col gap-2 mt-4 mb-4">
                             <Can
@@ -181,135 +337,22 @@
                         scope="user"
                         :id="contact.id"
                     />
-                    <div
-                        v-if="activeValue === 'settings'"
-                        class="flex flex-col gap-4"
-                    >
-                        <div
-                            v-for="(filler, idx) in fillers.user"
-                            class="flex items-center gap-3"
-                        >
-                            <details
-                                :open="openFiller === idx"
-                                class="w-full"
-                            >
-                                <summary
-                                    v-show="openFiller !== idx"
-                                    @click="openFiller = idx"
-                                >
-                                    <BaseInput
-                                        v-model="filler.field"
-                                        type="text"
-                                        placeholder="пр.: "
-                                        icon="ph:textbox"
-                                        :classes="{wrapper: 'w-full'}"
-                                        :form="'filler' + filler.id"
-                                        name="field"
-                                    />
-                                </summary>
-                                <BaseInput
-                                    ref="fieldRefs"
-                                    v-model="filler.field"
-                                    type="text"
-                                    placeholder="пр.: "
-                                    icon="ph:textbox"
-                                    :classes="{wrapper: 'w-full'}"
-                                    :form="'filler' + filler.id"
-                                    name="field"
-                                />
-                                <BaseSwitchThin
-                                    v-model="filler.is_required"
-                                    :form="'filler' + filler.id"
-                                    name="required"
-                                    label="Обязательное поле"
-                                    :classes="{wrapper: 'mt-4 max-w-fit'}"
-                                />
-                                <div class="flex gap-2 mt-4">
-                                    <form
-                                        :id="'filler' + filler.id"
-                                        @submit.prevent="onFillerSave"
-                                    >
-                                        <input
-                                            type="hidden"
-                                            name="action_id"
-                                            :value="`save${filler.id}`"
-                                        >
-                                        <input
-                                            type="hidden"
-                                            name="id"
-                                            :value="filler.id"
-                                        >
-                                        <input
-                                            type="hidden"
-                                            name="idx"
-                                            :value="idx"
-                                        >
-                                        <input
-                                            v-if="filler.id < 0"
-                                            type="hidden"
-                                            name="new"
-                                            value="new"
-                                        >
-                                        <BaseButton
-                                            size="sm"
-                                            type="submit"
-                                            :loading="isLoadingMap[`save${filler.id}`]"
-                                        >
-                                            Сохранить
-                                        </BaseButton>
-                                    </form>
-                                    <form @submit.prevent="onFillerDelete">
-                                        <input
-                                            v-if="filler.id < 0"
-                                            type="hidden"
-                                            name="new"
-                                            value="new"
-                                        >
-                                        <input
-                                            type="hidden"
-                                            name="action_id"
-                                            :value="`delete${filler.id}`"
-                                        >
-                                        <input
-                                            type="hidden"
-                                            name="id"
-                                            :value="filler.id"
-                                        >
-                                        <input
-                                            type="hidden"
-                                            name="idx"
-                                            :value="idx"
-                                        >
-                                        <BaseButton
-                                            color="danger"
-                                            size="sm"
-                                            type="submit"
-                                            :loading="isLoadingMap[`delete${filler.id}`]"
-                                        >
-                                            Удалить
-                                        </BaseButton>
-                                    </form>
-                                </div>
-                            </details>
-                        </div>
-                        <BaseButton
-                            v-if="currentUser?.role === UserRole.Admin"
-                            variant="pastel"
-                            class="w-full"
-                            @click="addFiller"
-                        >
-                            <Icon
-                                class="size-4 mr-2"
-                                name="ph:plus"
-                            />
-                            Добавить поле
-                        </BaseButton>
-                    </div>
                 </template>
             </BaseTabs>
         </section>
+        <CardRail
+            v-if="panelFolded"
+            :tabs="contactTabs"
+            :active="activeTab"
+            @select="openTab"
+        />
+        <CardPanelToggle
+            v-if="contact.id"
+            :collapsed="panelFolded"
+            @toggle="togglePanel()"
+        />
         <!-- the history takes the height next to the card from lg (it was a box cut at 100% - 4rem), full width on a phone -->
-        <section class="col-span-12 lg:col-span-8 flex flex-col relative min-w-0 lg:h-full lg:min-h-0">
+        <section class="col-span-12 flex flex-col relative min-w-0 lg:flex-1 lg:h-full lg:min-h-0">
             <p
                 v-if="eventsDenied"
                 class="text-sm text-muted-500 dark:text-muted-400"
@@ -400,6 +443,7 @@
                 </BaseTextarea>
             </div>
         </section>
+        </div>
         <Confirmation
             id="DeleteContactConfirmation"
             title="Удалить контакт?"
@@ -423,7 +467,13 @@ import { confirmTaskPlan } from "~/components/task/taskPlan";
 import ContactDeals from "~/components/company/ContactDeals.vue";
 import CardHistory from "~/components/audit/CardHistory.vue";
 import { phoneOrLocal } from "~/components/company/phone";
-import { confirmFillerDelete } from "~/components/company/fillerDelete";
+import CardHeaderToggle from "~/components/company/CardHeaderToggle.vue";
+import CardPanelToggle from "~/components/company/CardPanelToggle.vue";
+import CardRail from "~/components/company/CardRail.vue";
+import { isTelegramField, useCardLayout, useEmptyFields } from "~/components/company/cardLayout";
+import MessengerLookup, { type MessengerLookupResult } from "~/components/company/MessengerLookup.vue";
+import MoreFieldsToggle from "~/components/company/MoreFieldsToggle.vue";
+import { uploadUrl } from "~/utils/files";
 import EventsList from "~/components/common/EventsList.vue";
 import QuickNote from "~/components/common/QuickNote.vue";
 import { type HistoryFilters, emptyHistoryFilters, historyQuery } from "~/components/history/history";
@@ -495,15 +545,12 @@ const taskService = useService("tasks", {auth: true});
 const userService = useService("users", {auth: true});
 const fillersService = useService("fillers", {auth: true});
 const telegramService = useService("telegram", {auth: true});
-const openFiller = ref();
-const fieldRefs = ref();
 const eventsEnded = ref(false);
 const activeTab = ref("general");
 const contactTabs = computed(() => [
     { label: "Общее", value: "general" },
     ...(route.params.id !== "new" ? [{ label: "Сделки", value: "deals" }] : []),
     ...(route.params.id !== "new" ? [{ label: "История", value: "history" }] : []),
-    { label: "Настройка", value: "settings" },
 ]);
 const messageType = ref<typeof emailMessageType>(route.params.id !== "new" ? noteMessageType : taskMessageType);
 const toEmail = ref("");
@@ -561,66 +608,80 @@ const task = ref<Partial<Task>>({
     allDay: false
 });
 
-function addFiller() {
-    if (!fillers.value.user) fillers.value.user = [];
-    fillers.value.user.push({
-        id: --fakeId,
-        field: "",
-        target: "user",
-        created_at: new Date().toISOString(),
-        is_required: false,
-    });
-}
-
 function onAddtionalFillerValue(idx: number, filler: FillerValue) {
     let fillerValue = {...filler, id: filler.filler.id, value: "", new: true, tempId: Math.random().toString(32).slice(2)};
     contact.value.user_fillers.splice(idx + 1, 0, fillerValue);
     schema[fillerValue.tempId] = [required("Обязательное поле")];
+    // a second value asked for with «+» is shown at once, though it is empty
+    touchField(valueKey(fillerValue));
+}
+
+// ---------------------------------------------------------------- the layout of the card
+// the left panel folded to a rail and the head folded to a line (this browser, every contact card)
+const { panelCollapsed, headerCollapsed, togglePanel, toggleHeader } = useCardLayout("contact");
+const panelFolded = computed(() => !!contact.value.id && panelCollapsed.value);
+function openTab(value: string) {
+    activeTab.value = value;
+    togglePanel(false);
+}
+// tel: takes the digits and «+» only
+const telOf = (phone: string) => String(phone).replace(/[^\d+]/g, "");
+const isAdmin = computed(() => currentUser.value?.role === UserRole.Admin);
+
+// empty extra fields («Телефон 2», «Почта 2» …) are hidden until «Ещё поля»; a filled, required or typed-in one stays
+const { expanded: fieldsExpanded, isShown: fieldShown, emptyCount, touch: touchField } = useEmptyFields();
+function showEmptyFields(open: boolean) {
+    fieldsExpanded.value = open;
+}
+const valueKey = (filler: any) => String(filler.tempId ?? `v${filler.id}`);
+const emptyFieldCount = computed(() => emptyCount((contact.value.user_fillers ?? []).map((f: any) => ({
+    key: valueKey(f),
+    value: f.value,
+    required: f.filler?.is_required,
+}))));
+
+// ---------------------------------------------------------------- Telegram / WhatsApp of the number
+const avatarSrc = computed(() => {
+    const path = contact.value.avatar;
+    if (!path) return "";
+    return /^https?:\/\//.test(path) ? path : uploadUrl(path);
+});
+const telegramFillerId = computed(() => fillers.value.user?.find((f) => isTelegramField(f.field))?.id);
+const telegramValue = computed(() => (contact.value.user_fillers ?? [])
+    .find((uf: any) => uf.filler?.id === telegramFillerId.value && String(uf.value ?? "").trim())?.value ?? null);
+
+/**
+ * «Найти в Telegram и WhatsApp» found something: the API has put it on the contact (the photo; the «Telegram»
+ * field when it was empty). The card takes the photo and the messenger ids, and the saved «Telegram» value
+ * in place of its empty input (with its id, so «Сохранить» does not add it a second time); what is typed
+ * in the form stays.
+ */
+async function onMessengerFound(result: MessengerLookupResult) {
+    if (result.avatar) contact.value.avatar = result.avatar;
+    if (!contact.value.id) return;
+    const fresh = await promiseResult(userService.get<User>(String(contact.value.id)).exec());
+    if (!fresh.ok) return;
+    contact.value.avatar = fresh.value.avatar ?? contact.value.avatar;
+    contact.value.wa_id = fresh.value.wa_id ?? contact.value.wa_id;
+    contact.value.tg_id = fresh.value.tg_id ?? contact.value.tg_id;
+    const fillerId = telegramFillerId.value;
+    if (!fillerId) return;
+    const list: any[] = contact.value.user_fillers ?? [];
+    if (list.some((uf) => uf.filler?.id === fillerId && String(uf.value ?? "").trim())) return;
+    const saved = (fresh.value.user_fillers ?? [])
+        .filter((uf: any) => uf.filler?.id === fillerId && String(uf.value ?? "").trim())
+        .map((uf: any) => ({ ...uf, new: false, tempId: Math.random().toString(32).slice(2) }));
+    if (!saved.length) return;
+    const at = list.findIndex((uf) => uf.filler?.id === fillerId);
+    const rest = list.filter((uf) => uf.filler?.id !== fillerId);
+    rest.splice(at < 0 ? rest.length : at, 0, ...saved);
+    contact.value.user_fillers = rest;
 }
 
 const onCompanyInput = debounce((e: Event) => {
     const target = (e.target as HTMLInputElement);
     runCompanies(companiesService.find({name: target.value}).exec());
 }, 300);
-
-async function onFillerSave(e: Event) {
-    const target = e.target as HTMLFormElement;
-    const formData = new FormData(target);
-    const isNew = formData.get("new");
-    const field = formData.get("field");
-    const isRequired = formData.get("required") === "on";
-    const idx = Number(formData.get("idx") as string);
-    const id = Number(formData.get("id") as string);
-    const actionId = formData.get("action_id") as string;
-
-    if (isNew) {
-        const result = await promiseResult(runWithId(fillersService.create({ field, target: "user", is_required: isRequired }).exec(), actionId));
-        if (!result.ok) return toast.show({ message: result.error.message, type: "error", timeout: 3000 });
-        fillers.value.user.splice(idx, 1, result.value as Filler);
-        return;
-    }
-
-    const result = await promiseResult(runWithId(fillersService.patch(id, { field, target: "user", is_required: isRequired }).exec(), actionId));
-    if (!result.ok) toast.show({message: result.error.message, type: "error", timeout: 3000});
-}
-
-async function onFillerDelete(e: Event) {
-    const target = e.target as HTMLFormElement;
-    const formData = new FormData(target);
-    const isNew = formData.get("new");
-    const actionId = formData.get("action_id") as string;
-    const id = Number(formData.get("id") as string);
-    if (isNew) {
-        fillers.value.user = fillers.value.user.filter((f) => f.id !== id);
-        return;
-    }
-
-    // deleting a field deletes its value in every contact: say how many, and ask
-    if (!(await confirmFillerDelete(fillersService, id))) return;
-    const result = await promiseResult(runWithId(fillersService.remove(id).exec(), actionId));
-    if (!result.ok) return toast.show({ message: result.error.message, type: "error", timeout: 3000 });
-    fillers.value.user = fillers.value.user.filter((f) => f.id !== id);
-}
 
 async function onSubmit(e: Event) {
     const { id, username, phone, email, role, permissions, company } = contact.value;
@@ -975,12 +1036,6 @@ watch([fillers, contact], () => {
         contact.value.user_fillers.push(fillerValue);
         if (filler.is_required) schema[fillerValue.tempId] = [required("Обязательное поле")];
     }
-});
-
-watch(openFiller, () => {
-    nextTick(() => {
-        fieldRefs.value[openFiller.value].el?.focus();
-    });
 });
 
 onMounted(() => {

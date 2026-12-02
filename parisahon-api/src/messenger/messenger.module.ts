@@ -1,6 +1,8 @@
 import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { User } from '../user/user.entity';
+import { UserFiller } from '../user/user.filler.entity';
+import { Filler } from '../filler/filler.entity';
 import { Deal } from '../deal/deal.entity';
 import { Event } from '../events/event.entity';
 import { DealModule } from '../deal/deal.module';
@@ -10,15 +12,19 @@ import { ClientDealsService } from './client-deals.service';
 import { MessengerFilterService } from './messenger-filter.service';
 import { MessengerHealthService } from './messenger-health.service';
 import { MessengerController } from './messenger.controller';
+import { ContactLookup } from './contact-lookup.entity';
+import { ContactLookupService } from './contact-lookup.service';
+import { ContactLookupController } from './contact-lookup.controller';
 
 /**
  * What Telegram and WhatsApp share: the client's deal for a message, finding the client in the other
- * messenger, which chats are not for the CRM («Не клиент», colleagues), and whether the sessions work.
+ * messenger, which chats are not for the CRM («Не клиент», colleagues), whether the sessions work, and
+ * «Найти фото и мессенджеры» of a contact card (POST /users/:id/messenger-lookup).
  */
 @Module({
-  imports: [TypeOrmModule.forFeature([User, Deal, Event]), DealModule, AutomationModule],
-  providers: [MessengerLookupService, ClientDealsService, MessengerFilterService, MessengerHealthService],
-  controllers: [MessengerController],
+  imports: [TypeOrmModule.forFeature([User, UserFiller, Filler, Deal, Event, ContactLookup]), DealModule, AutomationModule],
+  providers: [MessengerLookupService, ClientDealsService, MessengerFilterService, MessengerHealthService, ContactLookupService],
+  controllers: [MessengerController, ContactLookupController],
   exports: [MessengerLookupService, ClientDealsService, MessengerFilterService, MessengerHealthService],
 })
 export class MessengerModule {}

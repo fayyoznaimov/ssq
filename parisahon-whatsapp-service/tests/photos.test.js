@@ -133,3 +133,29 @@ test('POST /resolve: wa_id and photo of a number, through the manager session', 
   assert.deepEqual([failed.status, failed.body.error], [502, 'whatsapp error'])
   await sleep(10)
 })
+
+test('POST /resolve respects WhatsApp: one lookup at a time, spaced, an hourly cap, rate-overlimit is 429', async (t) => {
+  const h = await harness(t, { config: { resolveGapMs: 150, resolvePerHour: 4 } })
+  await connected(h)
+  const asked = []
+  h.wa.onWhatsApp = async (nums) => { asked.push(Date.now()); return nums.map((n) => ({ jid: `${n}@s.whatsapp.net`, exists: true })) }
+  const three = await Promise.all(['+998900000001', '+998900000002', '+998900000003']
+    .map((phone) => h.api('POST', '/resolve', { user_id: 5, phone })))
+  assert.deepEqual(three.map((r) => r.status), [200, 200, 200])
+  assert.equal(asked.length, 3)
+  for (let i = 1; i < asked.length; i++) assert.ok(asked[i] - asked[i - 1] >= 140, `lookups ${asked[i] - asked[i - 1]} ms apart`)
+  // WhatsApp's own limit: 429, counted
+  h.wa.onWhatsApp = async () => { throw Object.assign(new Error('rate-overlimit'), { data: 429 }) }
+  const limited = await h.api('POST', '/resolve', { user_id: 5, phone: '+998900000004' })
+  assert.deepEqual([limited.status, limited.body.error, limited.body.retry_after], [429, 'rate limited', 600])
+  assert.match(limited.body.message, /ограничил/)
+  // the fifth lookup in the hour: refused before WhatsApp is asked
+  h.wa.onWhatsApp = async () => { throw new Error('must not be asked') }
+  const capped = await h.api('POST', '/resolve', { user_id: 5, phone: '+998900000005' })
+  assert.deepEqual([capped.status, capped.body.error], [429, 'too many lookups'])
+  assert.ok(capped.body.retry_after > 3000 && capped.body.retry_after <= 3600, capped.body.retry_after)
+  assert.match(capped.body.message, /Слишком много проверок/)
+  // the count is per session: another manager's number is not refused
+  assert.equal(h.manager.resolveState.get(6), undefined)
+  assert.equal(h.manager.resolveState.get(5).times.length, 4)
+})

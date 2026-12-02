@@ -26,7 +26,10 @@ Connects the managers' own Telegram accounts (Pyrogram) to the CRM.
 - `POST /resolve-phone {user_id, phone, first_name?, last_name?}` → `{tg_id|null, username, first_name,
   last_name, photo|null}`: is there a Telegram account behind the number, looked up with that manager's
   account through `contacts.importContacts` (the number stays in their Telegram contacts, so they can write
-  to it). 400 no session / bad phone, 429 Telegram's flood limit (`retry_after`), 503 no answer in
+  to it). With `forget: true` (the contact card's «Найти фото и мессенджеры», possibly through another
+  person's account) the address book is left as it was: a number that is a contact already is only read,
+  an imported one is deleted again (`contacts.deleteContacts` + `deleteByPhones`; `"forgotten": false` in
+  the answer when Telegram refused). 400 no session / bad phone, 429 Telegram's flood limit (`retry_after`), 503 no answer in
   `RESOLVE_TIMEOUT_SEC` (20). `helpers/phone_lookup.py`.
 - A file above `TG_MAX_AUTO_DOWNLOAD_MB` (25; 0 = no limit) is not saved: the payload carries
   `{remote: true, size, mime}` instead of a path, and the CRM shows a link. `GET /download?user_id&chat_id&message_id`

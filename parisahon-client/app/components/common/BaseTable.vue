@@ -49,6 +49,11 @@
             <span v-else class="whitespace-normal text-muted-500 dark:text-muted-300">{{ props.emptyText }}</span>
         </DefineEmpty>
 
+        <!-- «Колонки»: hide the columns a user does not need (kept per list in this browser) -->
+        <div v-if="showPicker" class="mb-2 flex justify-end">
+            <ColumnPicker v-model="hiddenColumns" :columns="pickerColumns" />
+        </div>
+
         <!-- a phone: every row is a card (the table showed two columns and hid the rest past the edge) -->
         <div v-if="asCards" class="flex flex-col gap-3" data-cards>
             <div
@@ -164,7 +169,7 @@
                     />
                 </TairoTableHeading>
                 <TairoTableHeading
-                    v-for="column in columns"
+                    v-for="column in visibleColumns"
                     :key="column.name"
                     class="py-2.5 px-4 relative whitespace-nowrap"
                     :class="alignClass(column)"
@@ -224,7 +229,7 @@
                         <BasePlaceload class="h-4 rounded-md w-full" />
                     </TairoTableCell>
                     <TairoTableCell
-                        v-for="column in props.columns"
+                        v-for="column in visibleColumns"
                         :key="column.name"
                         class="p-4"
                     >
@@ -255,7 +260,7 @@
                         />
                     </TairoTableCell>
                     <TairoTableCell
-                        v-for="column in props.columns"
+                        v-for="column in visibleColumns"
                         :key="column.name"
                         :class="[columnClass(item, column), alignClass(column)]"
                         :style="columnStyle(column)"
@@ -276,12 +281,13 @@
 </template>
 
 <script lang="ts" setup>
-import { createReusableTemplate, useMediaQuery } from "@vueuse/core";
+import { createReusableTemplate, useLocalStorage, useMediaQuery } from "@vueuse/core";
 import { conformToMask } from "text-mask-core";
 import type { RouteLocationRaw } from "vue-router";
 
 import { NuxtLink } from "#components";
 
+import ColumnPicker from "~/components/common/ColumnPicker.vue";
 import Money from "~/components/common/Money.vue";
 import Phone from "~/components/common/Phone.vue";
 import { type Column } from "~/components/common/types";
@@ -314,6 +320,10 @@ interface Props {
     emptyText?: string;
     // below 640 px the rows are cards; false keeps the table (it scrolls sideways)
     cards?: boolean;
+    // the «Колонки» button above the list: a user hides the columns they do not need. Needs `id`: the choice
+    // is kept per list in this browser (localStorage «<id>-hidden-columns»). The name of the row (the card's
+    // heading) and the buttons cannot be hidden, nor a column with `hideable: false`
+    columnPicker?: boolean;
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -335,6 +345,44 @@ const [DefineEmpty, ReuseEmpty] = createReusableTemplate();
 
 const isPhone = useMediaQuery("(max-width: 639px)");
 const asCards = computed(() => props.cards && isPhone.value);
+
+/* ---------- hidden columns («Колонки») ---------- */
+
+const isActionColumn = (column: Column) => column.name === "actions" || !column.label;
+
+/** the name of the row: the column marked 'title' for the cards, otherwise the first one; it is never hidden */
+const primaryColumn = computed(() =>
+    props.columns.find((c) => c.mobile === "title")
+    ?? props.columns.find((c) => !isActionColumn(c) && c.mobile !== "hide")
+);
+
+const canHide = (column: Column) => !isActionColumn(column) && column !== primaryColumn.value && column.hideable !== false;
+
+// a column of a stored name that is gone (an extra field deleted since) is simply not there
+const storedHidden = props.id
+    ? useLocalStorage<string[]>(`${props.id}-hidden-columns`, [])
+    : ref<string[]>([]);
+
+const hiddenColumns = computed<string[]>({
+    get: () => (Array.isArray(storedHidden.value) ? storedHidden.value.filter((n) => typeof n === "string") : []),
+    set: (names) => { storedHidden.value = [...new Set(names)]; },
+});
+
+const showPicker = computed(() => !!(props.columnPicker && props.id));
+
+/** the columns drawn: all of them without the picker (an old choice is not applied where it cannot be undone) */
+const visibleColumns = computed(() => {
+    if (!showPicker.value || !hiddenColumns.value.length) return props.columns;
+    const hidden = new Set(hiddenColumns.value);
+    return props.columns.filter((c) => !canHide(c) || !hidden.has(c.name));
+});
+
+/** the checkboxes of the picker: on a phone only what a card can show (the extra fields of a company are not on it) */
+const pickerColumns = computed(() =>
+    props.columns
+        .filter((c) => !isActionColumn(c) && (!asCards.value || c.mobile !== "hide" || c === primaryColumn.value))
+        .map((c) => ({ name: c.name, label: c.label, fixed: !canHide(c) }))
+);
 
 /* ---------- a failed load ---------- */
 
@@ -370,7 +418,7 @@ function retry() {
 /* ---------- selection ---------- */
 
 const columnsCount = computed(() => {
-    let columnsCount = props.columns.length + (props.bulkActions ? 1 : 0);
+    let columnsCount = visibleColumns.value.length + (props.bulkActions ? 1 : 0);
     if (props.actions) {
         columnsCount++;
     }
@@ -410,18 +458,13 @@ function setSelected(item: any, val: boolean) {
 
 /* ---------- cards ---------- */
 
-const isActionColumn = (column: Column) => column.name === "actions" || !column.label;
-
-/** the heading of a card: the column marked 'title', otherwise the first one */
-const cardTitle = computed(() =>
-    props.columns.find((c) => c.mobile === "title")
-    ?? props.columns.find((c) => !isActionColumn(c) && c.mobile !== "hide")
-);
+/** the heading of a card: the column marked 'title', otherwise the first one (never hidden) */
+const cardTitle = primaryColumn;
 const cardFields = computed(() =>
-    props.columns.filter((c) => c !== cardTitle.value && !isActionColumn(c) && c.mobile !== "hide")
+    visibleColumns.value.filter((c) => c !== cardTitle.value && !isActionColumn(c) && c.mobile !== "hide")
 );
 const cardActions = computed(() =>
-    props.columns.filter((c) => isActionColumn(c) && c.mobile !== "hide" && slots[c.name])
+    visibleColumns.value.filter((c) => isActionColumn(c) && c.mobile !== "hide" && slots[c.name])
 );
 
 /** an empty value is not shown on a card («Почта: —» says nothing) */

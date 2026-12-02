@@ -275,6 +275,15 @@ export default defineAppConfig({
                                 to: "/settings/calls",
                                 subject: "CallRecorder"
                             },
+                            {
+                                name: "Поля карточек",
+                                icon: {
+                                    name: "ph:textbox",
+                                    class: "w-5 h-5"
+                                },
+                                to: "/settings/fields",
+                                subject: "Settings"
+                            },
                         ],
                     },
                     {

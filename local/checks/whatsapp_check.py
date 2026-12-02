@@ -113,6 +113,120 @@ def multipart(path, fields, files, token):
             return e.code, t.decode(errors="replace")
 
 
+TELEGRAM_FIELDS = "('telegram', 'телеграм', 'телеграмм', 'tg', 'тг')"
+
+
+def messenger_lookup(admin, A, B):
+    """«Найти фото и мессенджеры» of a contact card: POST /users/:id/messenger-lookup (src/messenger/contact-lookup.*).
+    The stands have no messenger sessions: the answer without an account (409 / 503), the rights, the phone rules,
+    the daily limit, and the found path through the cache (a lookup row of the last days is answered as is and
+    fills the contact's empty places). Asking Telegram / WhatsApp themselves is covered by the services' unit
+    tests (test_resolve_phone.py: "forget"; photos.test.js: spacing and the hourly cap)."""
+    print("== «Найти фото и мессенджеры» (POST /users/:id/messenger-lookup)")
+    digits = f"99897{random.randint(1000000, 9999999)}"
+    phone = "+" + digits
+    username = f"audit_lk_{RUN}"
+    photo = f"lk_{RUN}_photo.jpg"
+    tg_id = random.randint(10**9, 2 * 10**9)
+    created_field = None
+    cid = other = nophone = None
+    try:
+        field = psql(f"select id from filler where target = 'user' and lower(trim(field)) in {TELEGRAM_FIELDS} order by id limit 1")
+        if not field:
+            # the CRM's field «Telegram» of contacts (production has it); made here only when missing, removed below
+            field = created_field = psql("insert into filler (target, field, is_required) values ('user', 'Telegram', false) returning id")
+        cid = int(psql(f"insert into \"user\" (username, role, phone, created_by) values ('{TAG} поиск', 'ctr_agent', '{digits[3:5]} {digits[5:8]} {digits[8:10]} {digits[10:]}', {A['id']}) returning id"))
+        nophone = int(psql(f"insert into \"user\" (username, role, created_by) values ('{TAG} без номера', 'ctr_agent', {A['id']}) returning id"))
+        url = lambda i: f"/users/{i}/messenger-lookup"  # noqa: E731
+
+        st, _ = http("POST", BASE + url(cid), {})
+        check("without a login -> 401", st == 401, st)
+        st, b = api("POST", url(B["id"]), {}, A["token"])
+        check("a staff account is not a contact -> 400", st == 400, (st, b))
+        st, b = api("POST", url(nophone), {}, A["token"])
+        check("a contact without a phone -> 400 «нет телефона»", st == 400 and "нет телефона" in message_of((st, b)), (st, b))
+        st, b = api("POST", url(cid), {"phone": "+998900000001"}, A["token"])
+        check("a number that is not the contact's -> 400", st == 400 and "не записан" in message_of((st, b)), (st, b))
+        st, b = api("POST", url(cid), {"phone": "abc"}, A["token"])
+        check("a body phone that is no phone -> 400", st == 400, (st, b))
+        st, b = api("POST", url(999999999), {}, A["token"])
+        check("a contact that does not exist -> 404", st == 404, (st, b))
+        psql(f"update \"user\" set permissions = jsonb_set(permissions, '{{contact,update}}', '1') where id = {B['id']}")
+        st, b = api("POST", url(cid), {}, B["token"])
+        check("a manager who may not change the contact (update: own) -> 403", st == 403, (st, b))
+        psql(f"update \"user\" set permissions = jsonb_set(permissions, '{{contact,update}}', '3') where id = {B['id']}")
+
+        # nobody's messenger connected (the stands): 409, or 503 when the services do not answer; never a 500
+        own = api("GET", f"/messenger/status?user_id={A['id']}", token=admin)[1] or {}
+        first = api("GET", "/messenger/status?user_id=1", token=admin)[1] or {}
+        live = [s for s in (own, first) for ch in ("telegram", "whatsapp") if (s.get(ch) or {}).get("status") == "connected"]
+        if live:
+            print("SKIP  the answer without a connected messenger: a real session is connected on this copy")
+        else:
+            st, b = api("POST", url(cid), {}, A["token"])
+            check("no messenger connected for the caller nor the admin -> 409 (503: services down), Russian message",
+                  (st == 409 and "не подключён" in message_of((st, b))) or (st == 503 and "не отвечает" in message_of((st, b))), (st, b))
+            n = psql(f"select count(*) from messenger_lookup where contact_id = {cid}")
+            check("... nothing recorded as a lookup", n == "0", n)
+
+        print("== ... the found path (a lookup of the last days, answered from the cache)")
+        psql("insert into messenger_lookup (phone, contact_id, requested_by, telegram, whatsapp, avatar, via_telegram, via_whatsapp, complete, created_at) "
+             f"values ('{phone}', null, 1, '{{\"found\": true, \"tg_id\": {tg_id}, \"username\": \"{username}\"}}', "
+             f"'{{\"found\": true, \"wa_id\": \"{digits}@s.whatsapp.net\"}}', '{photo}', 1, 1, true, now() - interval '1 day')")
+        st, b = api("POST", url(cid), {}, A["token"])
+        ok = st == 200 and isinstance(b, dict)
+        check("200 from the cache: no account needed, nothing asked", ok and b.get("cached") is True and b.get("phone") == phone, (st, b))
+        if ok:
+            check("... telegram found with @username and the t.me link",
+                  b.get("telegram") == {"found": True, "username": username, "link": f"https://t.me/{username}"}, b.get("telegram"))
+            check("... whatsapp found with the wa.me link", b.get("whatsapp") == {"found": True, "link": f"https://wa.me/{digits}"}, b.get("whatsapp"))
+            check("... the photo as a signed link, like every avatar",
+                  bool(re.fullmatch(rf"{re.escape(photo)}\?e=\d{{1,12}}&s=[0-9a-f]{{64}}", str(b.get("avatar")))), b.get("avatar"))
+            check("... via the accounts that asked, checked_at, note",
+                  b.get("via") == {"telegram": "user 1", "whatsapp": "user 1"} and bool(b.get("checked_at")) and b.get("note") is None, b)
+            check("... the contact's empty places were filled", sorted(b.get("updated") or []) == ["avatar", "telegram_field", "tg_id", "wa_id"], b.get("updated"))
+        row = psql(f"select avatar, tg_id, wa_id from \"user\" where id = {cid}")
+        check("contact: avatar, Telegram id and WhatsApp chat set", row == f"{photo}|{tg_id}|{digits}@s.whatsapp.net", row)
+        row = psql(f"select value from user_filler where user_id = {cid} and filler_id = {field}")
+        check("contact: the field «Telegram» = @username", row == f"@{username}", row)
+        row = psql(f"select count(*) from audit_log where contact_id = {cid} and source_ref = 'messenger-lookup' and actor_id = {A['id']}")
+        check("the contact's history (journal) shows the change by the manager who pressed the button", row not in ("", "0"), row)
+        row = psql(f"select count(*) from audit_log where contact_id = {cid} and source_ref = 'messenger-lookup' and changes ? 'avatar'")
+        check("... with the photo among the changes", row not in ("", "0"), row)
+
+        psql(f"update \"user\" set avatar = 'manual_{RUN}_avatar.jpg' where id = {cid}")
+        psql(f"update user_filler set value = '@manual_{RUN}' where user_id = {cid} and filler_id = {field}")
+        st, b = api("POST", url(cid), {}, A["token"])
+        row = psql(f"select u.avatar, f.value from \"user\" u join user_filler f on f.user_id = u.id and f.filler_id = {field} where u.id = {cid}")
+        check("again: what a person entered is never overwritten", st == 200 and b.get("updated") == [] and row == f"manual_{RUN}_avatar.jpg|@manual_{RUN}", (st, b, row))
+
+        other = int(psql(f"insert into \"user\" (username, role, phone, created_by) values ('{TAG} дубль', 'ctr_agent', '{phone}', {A['id']}) returning id"))
+        st, b = api("POST", url(other), {}, A["token"])
+        row = psql(f"select coalesce(tg_id::text, '-'), coalesce(wa_id, '-'), avatar from \"user\" where id = {other}")
+        check("another contact with the same number: Telegram / WhatsApp of the first are not copied (a possible duplicate), the photo is",
+              st == 200 and row == f"-|-|{photo}", (st, b, row))
+
+        if not live:
+            st, b = api("POST", url(cid), {"force": True}, A["token"])
+            check("force: the cache is not used (asks again -> 409 / 503 on a copy without sessions)", st in (409, 503), (st, b))
+
+        limit = int(env_value("MESSENGER_LOOKUP_USER_PER_DAY", "30") or 30)
+        if limit > 0:
+            psql(f"insert into messenger_lookup (phone, requested_by, complete) select '+000{RUN}', {A['id']}, false from generate_series(1, {limit})")
+            st, b = api("POST", url(cid), {"force": True}, A["token"])
+            check(f"the daily limit of a person ({limit}) -> 429 with a Russian message", st == 429 and "Лимит" in message_of((st, b)), (st, b))
+            st, b = api("POST", url(cid), {}, A["token"])
+            check("... a number in the cache is still answered", st == 200 and b.get("cached") is True, (st, b))
+    finally:
+        ids = ",".join(str(i) for i in (cid, other, nophone) if i) or "0"
+        psql(f"delete from messenger_lookup where phone in ('{phone}', '+000{RUN}') or contact_id in ({ids})")
+        psql(f"delete from user_filler where user_id in ({ids})")
+        if created_field:
+            psql(f"delete from user_filler where filler_id = {created_field}; delete from filler where id = {created_field}")
+        left = psql(f"select count(*) from messenger_lookup where phone in ('{phone}', '+000{RUN}')")
+        check("lookup rows removed", left == "0", left)
+
+
 def main():
     """WhatsApp of the managers: POST /whatsapp/incoming (service token), connect / status / send (people)."""
     token = env_value("WHATSAPP_SERVICE_TOKEN")
@@ -318,6 +432,8 @@ def main():
               (st == 400 and "подключ" in message_of((st, b))) or st == 503, (st, b))
         n = psql(f"select count(*) from event where deal_id = {deal_id} and type = 16 and outgoing and after_state->>'message' = 'Salom'")
         check("a message WhatsApp did not accept is not written to the history", n == "0", n)
+
+        messenger_lookup(admin, A, B)
     finally:
         print("== cleanup")
         ids = ",".join(str(u["id"]) for u in users.values()) or "0"

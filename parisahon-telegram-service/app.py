@@ -17,9 +17,11 @@ CRM_API_TOKEN, the same shared secret the service sends to the API): otherwise 4
                        after SEND_TIMEOUT_SEC: the listener records the message in the CRM itself when it is
                        out. The same request_id again (a repeated click) is not sent twice: the first answer
                        is repeated, or awaited while it is still being sent.
-  POST /resolve-phone  {user_id, phone, first_name?, last_name?} -> 200 {tg_id|null, username, first_name,
+  POST /resolve-phone  {user_id, phone, first_name?, last_name?, forget?} -> 200 {tg_id|null, username, first_name,
                        last_name, photo|null}: is there a Telegram account behind the number, looked up with
-                       that manager's account (the number stays in their Telegram contacts); 400 {message}
+                       that manager's account (the number stays in their Telegram contacts; with forget: true
+                       the address book is left as it was — a number imported for the lookup is deleted again,
+                       "forgotten": false in the answer when Telegram refused that); 400 {message}
                        no session / bad phone, 429 {message, retry_after?} Telegram's flood limit,
                        503 {message} the listener is not running or did not answer in RESOLVE_TIMEOUT_SEC
   POST /resolve-name   {user_id, name} -> 200 {matches: [{tg_id, phone|null, username, first_name, last_name}]}:

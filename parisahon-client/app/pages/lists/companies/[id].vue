@@ -1,9 +1,44 @@
 <template>
     <div class="flex flex-col gap-4 px-4 lg:px-10 lg:h-[calc(100vh-6.4rem)]">
         <!-- the head of a saved company: who it is, who leads it, how to reach it, what is next -->
+        <!-- folded (the arrow on the right, remembered in this browser): one slim line, the history gets the height -->
         <BaseCard
-            v-if="!isAdd && company.id"
+            v-if="!isAdd && company.id && headerCollapsed"
+            class="shrink-0 flex items-center gap-3 px-4 py-1.5 min-w-0"
+            data-card-header="collapsed"
+        >
+            <NuxtLink
+                to="/lists/companies"
+                class="lg:hidden shrink-0 text-muted-500 hover:text-primary-500"
+                title="К списку компаний"
+            >
+                <Icon
+                    name="ph:arrow-left"
+                    class="size-4"
+                />
+            </NuxtLink>
+            <span class="truncate text-sm font-semibold text-muted-800 dark:text-white">{{ company.name }}</span>
+            <span class="hidden truncate text-xs text-muted-500 sm:inline dark:text-muted-400">{{ headline }}</span>
+            <a
+                v-if="company.phone"
+                :href="`tel:${telOf(company.phone)}`"
+                class="ms-auto shrink-0 inline-flex items-center gap-1 text-xs text-primary-600 hover:underline dark:text-primary-300"
+            >
+                <Icon
+                    name="ph:phone"
+                    class="size-3.5"
+                />{{ company.phone }}
+            </a>
+            <CardHeaderToggle
+                :collapsed="true"
+                :class="company.phone ? '' : 'ms-auto'"
+                @toggle="toggleHeader(false)"
+            />
+        </BaseCard>
+        <BaseCard
+            v-else-if="!isAdd && company.id"
             class="shrink-0 flex flex-col gap-2 p-4 lg:flex-row lg:items-center lg:justify-between"
+            data-card-header="open"
         >
             <div class="flex items-start gap-3 min-w-0">
                 <NuxtLink
@@ -16,7 +51,7 @@
                         class="size-5"
                     />
                 </NuxtLink>
-                <div class="min-w-0">
+                <div class="min-w-0 flex-1">
                     <h1 class="text-lg font-semibold text-muted-800 dark:text-white break-words">
                         {{ company.name }}
                     </h1>
@@ -24,6 +59,12 @@
                         {{ headline }}
                     </p>
                 </div>
+                <!-- phone: the fold button stays at the top right -->
+                <CardHeaderToggle
+                    class="lg:hidden"
+                    :collapsed="false"
+                    @toggle="toggleHeader(true)"
+                />
             </div>
             <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm">
                 <a
@@ -55,18 +96,30 @@
                         class="size-4"
                     />{{ nextTaskText }}
                 </span>
+                <CardHeaderToggle
+                    class="hidden lg:flex"
+                    :collapsed="false"
+                    @toggle="toggleHeader(true)"
+                />
             </div>
         </BaseCard>
-        <!-- no column gaps below lg: 11 gaps of 2rem were wider than a phone and pushed the card off the right edge -->
-        <div class="grid grid-cols-12 gap-x-0 gap-y-6 lg:gap-8 lg:flex-1 lg:min-h-0">
+        <!-- no column gaps below lg: 11 gaps of 2rem were wider than a phone and pushed the card off the right edge.
+             From lg a row: the form (a third), the fold button on the border, the history; the form folded to
+             a rail of tab icons gives the history the width (remembered in this browser, cardLayout.ts) -->
+        <div
+            class="grid grid-cols-12 gap-x-0 gap-y-6 lg:flex lg:flex-1 lg:min-h-0"
+            :class="isAdd ? 'lg:gap-8' : 'lg:gap-0'"
+        >
             <!-- novalidate: the form checks itself (validate() in onSubmit: the toast names the fields, the
                  first wrong one gets the cursor); the browser's own check of `required` stopped the submit
                  before it and showed only its bubble. It scrolls by itself on a computer, so «Сохранить» is in
-                 reach; on a phone a saved company shows the feed first (history and reply), the form below. -->
+                 reach; on a phone a saved company shows the feed first (history and reply), the form below.
+                 Folded it is only hidden (lg:hidden), so what was typed stays. -->
             <form
                 ref="formRef"
-                class="company-card col-span-12 lg:col-span-4 rounded-md lg:h-full lg:overflow-y-auto lg:pe-2"
-                :class="isAdd ? '' : 'order-2 lg:order-none'"
+                class="company-card col-span-12 rounded-md lg:h-full lg:w-1/3 lg:shrink-0 lg:overflow-y-auto lg:pe-2"
+                :class="[isAdd ? '' : 'order-2 lg:order-none', panelFolded ? 'lg:hidden' : '']"
+                data-card-panel
                 novalidate
                 @submit.prevent="onSubmit"
             >
@@ -142,28 +195,20 @@
                             :inn="company.inn"
                             :exclude-company-id="isAdd ? null : Number(route.params.id)"
                         />
-                        <ul class="flex flex-col gap-3">
+                        <!-- the values of the extra fields as a plain form; an empty one is hidden until «Ещё поля»
+                             (a filled or required one always shows). The fields themselves are set up by the admin
+                             in Настройки → Поля карточек. -->
+                        <ul
+                            v-if="company.fillers?.length"
+                            class="flex flex-col gap-3"
+                            data-fields
+                        >
                             <li
                                 v-for="(filler, idx) in company.fillers"
+                                v-show="fieldShown(fillerKey(filler), filler.value, filler.is_required)"
                                 :key="filler.id"
                                 class="flex items-end gap-2"
                             >
-                                <!-- <input
-                                    type="hidden"
-                                    name="fillers"
-                                    :value="filler.id"
-                                >
-                                <input
-                                    type="hidden"
-                                    :name="`fillers.${filler.id}.${idx}.tempId`"
-                                    :value="filler.tempId"
-                                >
-                                <input
-                                    v-if="filler.new"
-                                    type="hidden"
-                                    :name="`fillers.${filler.id}.${idx}.new`"
-                                    value="new"
-                                > -->
                                 <BaseInput
                                     v-model="filler.value"
                                     :classes="{
@@ -174,10 +219,31 @@
                                     :name="`fillers.${filler.id}.${idx}`"
                                     :required="filler.is_required"
                                     :error="errors[fillerKey(filler)]"
-                                    @input="(e: Event) => onChange(fillerKey(filler), (e.target as HTMLInputElement).value)"
+                                    @input="(e: Event) => { touchField(fillerKey(filler)); onChange(fillerKey(filler), (e.target as HTMLInputElement).value) }"
                                 />
                             </li>
                         </ul>
+                        <div
+                            v-if="emptyFieldCount || isAdmin"
+                            class="flex flex-wrap items-center justify-between gap-2"
+                        >
+                            <MoreFieldsToggle
+                                :expanded="fieldsExpanded"
+                                :count="emptyFieldCount"
+                                @update:expanded="showEmptyFields"
+                            />
+                            <NuxtLink
+                                v-if="isAdmin"
+                                to="/settings/fields?target=company"
+                                class="ms-auto inline-flex items-center gap-1 text-xs text-muted-500 underline-offset-2 hover:text-primary-500 hover:underline dark:text-muted-400"
+                                data-fields-settings
+                            >
+                                <Icon
+                                    name="ph:gear-six"
+                                    class="size-3.5"
+                                /> Настроить поля
+                            </NuxtLink>
+                        </div>
                         <BaseCheckbox
                             v-model="company.is_old"
                             rounded="sm"
@@ -223,11 +289,6 @@
                         scope="company"
                         :id="company.id"
                     />
-                    <!--  SETTINGS  -->
-                    <!--  kept alive, so the open field and the ids of new fields survive a tab switch  -->
-                    <KeepAlive>
-                        <CompanyFillersSettings v-if="activeValue === 'settings'" />
-                    </KeepAlive>
                     <!--  Files, Reconrdings  -->
                     <CompanySources
                         :list="activeTab"
@@ -279,8 +340,20 @@
                 </Can>
             </div>
             </form>
+            <CardRail
+                v-if="panelFolded"
+                :tabs="tabs"
+                :active="activeTab"
+                @select="openTab"
+            />
+            <CardPanelToggle
+                v-if="!isAdd"
+                :collapsed="panelFolded"
+                @toggle="togglePanel()"
+            />
             <CompanyFeed
                 :company="company"
+                class="lg:flex-1"
                 :class="isAdd ? '' : 'order-1 lg:order-none'"
             />
         </div>
@@ -304,7 +377,11 @@ import CardRecognition, { type RecognitionResult } from "~/components/company/Ca
 import CompanyDeals from "~/components/company/CompanyDeals.vue";
 import CompanyFeed from "~/components/company/CompanyFeed.vue";
 import CardHistory from "~/components/audit/CardHistory.vue";
-import CompanyFillersSettings from "~/components/company/CompanyFillersSettings.vue";
+import CardHeaderToggle from "~/components/company/CardHeaderToggle.vue";
+import CardPanelToggle from "~/components/company/CardPanelToggle.vue";
+import CardRail from "~/components/company/CardRail.vue";
+import { useCardLayout, useEmptyFields } from "~/components/company/cardLayout";
+import MoreFieldsToggle from "~/components/company/MoreFieldsToggle.vue";
 import CompanySources from "~/components/company/CompanySources.vue";
 import CtrAgentForm from "~/components/company/CtrAgentForm.vue";
 import BaseCheckbox from "~/components/form/BaseCheckbox.vue";
@@ -367,6 +444,26 @@ const { onChange, validate, errors } = useValidation(schema);
 const formRef = ref<HTMLFormElement>();
 // the key of an extra field in the schema and in `errors`
 const fillerKey = (filler: { id: number }) => `filler-${filler.id}`;
+
+// the left panel folded to a rail and the head folded to a line (this browser, every company card);
+// a new company is always shown whole
+const { panelCollapsed, headerCollapsed, togglePanel, toggleHeader } = useCardLayout("company");
+const panelFolded = computed(() => !isAdd && panelCollapsed.value);
+function openTab(value: string) {
+    activeTab.value = value;
+    togglePanel(false);
+}
+
+// empty extra fields are hidden until «Ещё поля» (a filled, required or just typed-in one stays)
+const { expanded: fieldsExpanded, isShown: fieldShown, emptyCount, touch: touchField } = useEmptyFields();
+function showEmptyFields(open: boolean) {
+    fieldsExpanded.value = open;
+}
+const emptyFieldCount = computed(() => emptyCount((company.value.fillers ?? []).map((f: any) => ({
+    key: fillerKey(f),
+    value: f.value,
+    required: f.is_required,
+}))));
 
 const companyFillersDTO = computed(() => {
     return (company.value.fillers ?? []).filter((f) => String(f.value ?? "").trim());
@@ -666,6 +763,9 @@ async function loadCompany() {
 // });
 
 const user = useState<User>("user");
+// the extra fields are set up on their own settings page now (the tab «Настройка» of the card is gone):
+// the admin gets a link «Настроить поля» under them
+const isAdmin = computed(() => user.value?.role === UserRole.Admin);
 
 const tabs = computed(() => {
     const generalTabs = [
@@ -673,11 +773,6 @@ const tabs = computed(() => {
         { label: "Реквизиты", value: "requisites", order: 2 },
         { label: "Контакты", value: "contacts", order: 2.5 },
     ];
-
-
-    if (user.value.role == UserRole.Admin) {
-        generalTabs.push({ label: "Настройка", value: "settings", order: 5 });
-    }
 
     if (!isAdd) {
         generalTabs.push({ label: "Сделки", value: "deals", order: 2.7 });

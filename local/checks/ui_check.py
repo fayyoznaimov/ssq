@@ -25,6 +25,7 @@ STATIC = [
     "/analytics/sales", "/analytics/managers", "/analytics/employees", "/analytics/products", "/analytics/events",
     "/analytics/goals", "/analytics/goals/settings", "/analytics/consolidated", "/analytics/calls",
     "/requests", "/settings/deals", "/settings/groups", "/settings/users", "/settings/transporters", "/settings/calls",
+    "/settings/fields",
 ]
 
 
@@ -141,6 +142,8 @@ def main():
     agent_rights_checks()
     settings_checks()
     feed_checks()
+    column_checks()
+    card_checks()
     print(f"\nRESULT: {results['PASS']} passed, {results['FAIL']} failed")
     return 1 if results["FAIL"] else 0
 
@@ -180,6 +183,59 @@ def shell_checks(report, dynamic):
     unlit = [r["path"] for r in rep or [] if r["size"] == "pc" and r["url"] not in ("/login", "/403") and not r.get("probe")]
     check("the menu lights the section of a card and of a page under it (/deals/35, /deals/trash, /settings/users)",
           rep is not None and not unlit, ", ".join(unlit) or (proc.stderr or proc.stdout)[-300:])
+
+
+def column_checks():
+    """«Колонки» of the lists (the owner, 2026-12: «нужно добавить функцию скрытия колонки»): BaseTable with
+    `column-picker` has the button above the table on the lists; its menu has a checkbox per column, the name
+    is always shown, «Показать все». A choice kept in the browser (localStorage «<list>-hidden-columns») hides
+    those columns from the table, the name cannot be hidden even when stored, an extra field of the company
+    hides too; on a phone the cards still show the companies."""
+    out = lambda name: os.path.join(ROOT, "local", "dev", "screens", "ui-columns", name)
+    lists = ["/lists/companies", "/lists/contacts", "/lists/products", "/lists/files", "/deals", "/tasks"]
+    rep, proc = screens(lists, SCREEN_PROBE="[data-column-picker] button", SCREEN_OUT=out("lists"))
+    if rep is None:
+        check("«Колонки»: screenshots ran", False, (proc.stderr or proc.stdout)[-800:])
+        return
+    missing = [r["path"] for r in rep if r["size"] == "pc" and r["url"] not in ("/login", "/403") and not r.get("probe")]
+    check("«Колонки» button above the lists (companies, contacts, products, files, deals, tasks)", not missing, ", ".join(missing))
+    phone = next((r for r in rep if r["size"] == "phone" and r["path"] == "/lists/companies"), {})
+    check("«Колонки» on a phone: the companies list has the button", (phone.get("probe") or 0) > 0, phone.get("probe"))
+
+    # the menu: a checkbox per column (the name ticked for good), «Показать все»; on a phone too
+    rep, proc = screens(["/lists/companies"], SCREEN_CLICK="[data-column-picker] button",
+                        SCREEN_PROBE="[data-column-picker-panel] [data-column-picker-item]", SCREEN_OUT=out("menu"))
+    rows = {r["size"]: r for r in rep or []}
+    pc, phone = rows.get("pc") or {}, rows.get("phone") or {}
+    text = pc.get("text") or ""
+    check("«Колонки» menu: a checkbox per column, «Название (всегда)», «Показать все»",
+          (pc.get("probe") or 0) >= 6 and "Название (всегда)" in text and "Показать все" in text and "Сумма продаж" in text
+          and not pc.get("pageErrors"), f"items {pc.get('probe')}, errors {pc.get('pageErrors')}, {(proc.stderr or '')[-200:]}")
+    check("«Колонки» menu opens on a phone", (phone.get("probe") or 0) >= 3 and "Показать все" in (phone.get("text") or ""),
+          f"items {phone.get('probe')}")
+
+    # a stored choice: «Почта», «Сделок» and an extra field hidden; «Название» stays though it is in the list
+    filler = one("select id from filler where target = 'company' order by id limit 1")
+    hidden = ["email", "deal_count", "name"] + ([f"filler-{filler}"] if filler else [])
+    gone = 'thead th[data-col-id="email"], thead th[data-col-id="deal_count"]' + (f', thead th[data-col-id="filler-{filler}"]' if filler else "")
+    storage = json.dumps({"companies-hidden-columns": json.dumps(hidden)})
+    rep, proc = screens(["/lists/companies"], SCREEN_STORAGE=storage, SCREEN_PROBE=gone, SCREEN_OUT=out("hidden"))
+    rows = {r["size"]: r for r in rep or []}
+    pc, phone = rows.get("pc") or {}, rows.get("phone") or {}
+    text = pc.get("text") or ""
+    count = 2 + (1 if filler else 0)
+    check("hidden columns stay hidden after a reload (localStorage per list); the name cannot be hidden",
+          bool(pc) and pc.get("probe") == 0 and "Название" in text and "Телефон" in text and f"скрыто {count}" in text
+          and not pc.get("pageErrors"),
+          f"hidden headings still drawn: {pc.get('probe')}, «скрыто {count}» shown: {f'скрыто {count}' in text}, errors {pc.get('pageErrors')}")
+    has_companies = one("select count(*) from company where deleted_at is null") not in ("", "0")
+    rep, proc = screens(["/lists/companies"], SCREEN_STORAGE=storage, SCREEN_PROBE="[data-cards] [data-card]", SCREEN_OUT=out("cards"))
+    phone = next((r for r in rep or [] if r["size"] == "phone"), {})
+    if has_companies:
+        # (the text of the page is not searched for «Почта»: the menu of the CRM has a section of that name)
+        check("companies on a phone with hidden columns: still cards, no JS error",
+              (phone.get("probe") or 0) > 0 and not phone.get("pageErrors"),
+              f"cards {phone.get('probe')}, errors {phone.get('pageErrors')}")
 
 
 def feed_checks():
@@ -430,6 +486,109 @@ def settings_checks():
                 "commit",
             ]))
         except Exception as error:  # the report goes on; the rows are named AUDIT-ui-*
+            print(f"cleanup of {tag} failed: {error}")
+
+
+def card_checks():
+    """The cards of a company, a contact and a deal (the owner, 2026-12: «фото слишком перегружено», «зачем тут 2 почта
+    и телефон если они пустые?», «добавить функцию которая скроет и окно чата будет больше», «шапку тоже можно было
+    скрыть», «фотки и тг воцап можно найти по номерам»): no field management in the card (it is on «Поля карточек»,
+    /settings/fields, the admin has «Настроить поля»); an empty extra field of a contact is hidden under «Ещё поля»,
+    a filled one shows; the button on the border folds the left panel to a rail of tab icons, the head folds to one
+    line, both remembered in the browser; next to the phone of a saved contact «Найти в Telegram и WhatsApp»."""
+    import secrets
+
+    run = secrets.token_hex(3)
+    tag = f"AUDIT-ui-card-{run}"
+    out = lambda name: os.path.join(ROOT, "local", "dev", "screens", "ui-card", name)
+    try:
+        admin = one("select id from \"user\" where email = 'admin@gmail.com'")
+        empty = one(f"insert into filler (target, field, is_required) values ('user', '{tag}-пусто', false) returning id")
+        full = one(f"insert into filler (target, field, is_required) values ('user', '{tag}-поле', false) returning id")
+        company = one(f"insert into company (name, is_old, created_by) values ('{tag} Текстиль', false, {admin}) returning id")
+        contact = one(f"insert into \"user\" (username, email, phone, role, company_id) values ('{tag}-client', "
+                      f"'audit-ui-{run}-card@example.test', '+998900000{secrets.randbelow(900) + 100}', 'ctr_agent', {company or 'null'}) returning id")
+        if contact and full:
+            one(f"insert into user_filler (user_id, filler_id, value) values ({contact}, {full}, '{tag}-значение') returning id")
+        if not (empty and full and company and contact):
+            check("cards: test rows created", False, (empty, full, company, contact))
+            return
+        page, person = f"/lists/companies/{company}", f"/lists/contacts/{contact}"
+
+        rep, proc = screens([page], SCREEN_TAB="Контакты", SCREEN_PROBE="[data-panel-toggle]", SCREEN_OUT=out("company"))
+        row = next((r for r in rep or [] if r["size"] == "pc"), None)
+        if not row:
+            check("cards: screenshots ran", False, (proc.stderr or proc.stdout)[-800:])
+            return
+        text = row.get("text") or ""
+        check("company card: no field management in it (no «Обязательное поле», «Добавить поле», tab «Настройка»)",
+              "Обязательное поле" not in text and "Добавить поле" not in text and "\nНастройка\n" not in text, text[:300])
+        check("company card, a contact: a filled extra field shows, an empty one is hidden under «Ещё поля»",
+              f"{tag}-значение" in text or f"{tag}-поле" in text, text[:400])
+        check("company card, a contact: the empty extra field is hidden, «Ещё поля» offers it",
+              f"{tag}-пусто" not in text and "Ещё поля" in text, text[:400])
+        check("company card, a saved contact with a phone: «Найти в Telegram и WhatsApp» next to it",
+              "Найти в Telegram и WhatsApp" in text, text[:300])
+        check("company card: the fold button on the border between the panel and the history",
+              (row.get("probe") or 0) > 0, row.get("probe"))
+
+        rep, proc = screens([page], SCREEN_CLICK="[data-panel-toggle]", SCREEN_PROBE="[data-card-rail]:visible", SCREEN_OUT=out("folded"))
+        row = next((r for r in rep or [] if r["size"] == "pc"), {})
+        check("company card: the border button folds the panel to a rail of tab icons",
+              (row.get("probe") or 0) > 0 and not row.get("pageErrors"), row.get("pageErrors") or row.get("probe"))
+        rep, proc = screens([page], SCREEN_STORAGE=json.dumps({"card.company.panelCollapsed": "1"}),
+                            SCREEN_PROBE="[data-card-panel]:visible", SCREEN_OUT=out("remembered"))
+        row = next((r for r in rep or [] if r["size"] == "pc"), {})
+        check("company card: a folded panel is remembered (the form is hidden, the history next to the rail)",
+              bool(row) and (row.get("probe") or 0) == 0, row.get("probe"))
+        rep, proc = screens([page], SCREEN_CLICK="[data-header-toggle]:visible", SCREEN_PROBE='[data-card-header="collapsed"]',
+                            SCREEN_OUT=out("header"))
+        rows = {r["size"]: r for r in rep or []}
+        check("company card: the head folds to one line (PC and phone)",
+              all((rows.get(size) or {}).get("probe") for size in ("pc", "phone")), {k: v.get("probe") for k, v in rows.items()})
+
+        rep, proc = screens([person], SCREEN_PROBE='[data-card-header="open"] [data-messenger-lookup]', SCREEN_OUT=out("contact"))
+        row = next((r for r in rep or [] if r["size"] == "pc"), {})
+        text = row.get("text") or ""
+        check("contact card: a head with the name and «Найти в Telegram и WhatsApp» by the phone",
+              (row.get("probe") or 0) > 0 and f"{tag}-client" in text, text[:300])
+        check("contact card: no field management; the empty field under «Ещё поля»; «Настроить поля» for the admin",
+              "Обязательное поле" not in text and "Добавить поле" not in text and f"{tag}-пусто" not in text
+              and "Ещё поля" in text and "Настроить поля" in text, text[:400])
+        rep, proc = screens([person], SCREEN_CLICK="[data-more-fields]", SCREEN_OUT=out("contact-more"))
+        row = next((r for r in rep or [] if r["size"] == "pc"), {})
+        check("contact card: «Ещё поля» shows the empty field", f"{tag}-пусто" in (row.get("text") or ""), (row.get("text") or "")[:300])
+
+        rep, proc = screens(["/settings/fields?target=user"], SCREEN_OUT=out("settings"))
+        row = next((r for r in rep or [] if r["size"] == "pc"), {})
+        text = row.get("text") or ""
+        check("«Поля карточек» (/settings/fields): the fields of contacts, «Обязательное», «Добавить поле»",
+              not row.get("pageErrors") and "Поля карточек" in text and "Добавить поле" in text and "Обязательное" in text,
+              row.get("pageErrors") or text[:300])
+
+        deal = one("select id from deal where deleted_at is null order by id desc limit 1")
+        if deal:
+            rep, proc = screens([f"/deals/{deal}"], SCREEN_CLICK="[data-panel-toggle]", SCREEN_PROBE="[data-card-rail]:visible",
+                                SCREEN_OUT=out("deal"))
+            row = next((r for r in rep or [] if r["size"] == "pc"), {})
+            check("deal card: the border button folds the left column to a rail of tab icons",
+                  (row.get("probe") or 0) > 0 and not row.get("pageErrors"), row.get("pageErrors") or row.get("probe"))
+            rep, proc = screens([f"/deals/{deal}"], SCREEN_CLICK="[data-header-toggle]:visible", SCREEN_PROBE='[data-card-header="collapsed"]',
+                                SCREEN_OUT=out("deal-header"))
+            row = next((r for r in rep or [] if r["size"] == "pc"), {})
+            check("deal card: the head folds to one line", (row.get("probe") or 0) > 0, row.get("probe"))
+    finally:
+        try:
+            one(";".join([
+                "begin",
+                f"delete from user_filler where user_id in (select id from \"user\" where email like 'audit-ui-{run}-%')",
+                f"delete from user_filler where filler_id in (select id from filler where field like '{tag}-%')",
+                f"delete from filler where field like '{tag}-%'",
+                f"delete from \"user\" where email like 'audit-ui-{run}-%'",
+                f"delete from company where name = '{tag} Текстиль'",
+                "commit",
+            ]))
+        except Exception as error:  # the report goes on; the rows are named AUDIT-ui-card-*
             print(f"cleanup of {tag} failed: {error}")
 
 

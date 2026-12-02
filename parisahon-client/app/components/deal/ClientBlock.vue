@@ -26,7 +26,16 @@
                     <div class="flex min-w-0 items-center gap-1.5">
                         <NuxtLink :to="`/lists/contacts/${contact.id}`" class="truncate font-medium text-muted-900 hover:underline dark:text-white">{{ contact.username }}</NuxtLink>
                         <Icon v-if="contact.tg_id" name="ph:telegram-logo" class="size-4 shrink-0 text-sky-500" title="Есть Telegram" />
-                        <Icon v-if="contact.wa_id" name="ph:whatsapp-logo" class="size-4 shrink-0 text-emerald-500" title="Есть WhatsApp" />
+                        <!-- the contact writes from WhatsApp: the icon opens the chat (wa.me/<digits of the phone>) -->
+                        <a
+                            v-if="contact.wa_id && whatsappLink(contact.phone)"
+                            :href="whatsappLink(contact.phone)!"
+                            target="_blank"
+                            rel="noopener"
+                            class="shrink-0"
+                            title="Открыть в WhatsApp"
+                        ><Icon name="ph:whatsapp-logo" class="size-4 text-emerald-500" /></a>
+                        <Icon v-else-if="contact.wa_id" name="ph:whatsapp-logo" class="size-4 shrink-0 text-emerald-500" title="Есть WhatsApp" />
                     </div>
                     <div class="flex flex-wrap items-center gap-x-3 text-xs">
                         <a v-if="contact.phone" :href="'tel:' + contact.phone.replace(/[^\d+]/g, '')" class="font-mono text-muted-500 hover:text-primary-500 dark:text-muted-400">{{ contact.phone }}</a>
@@ -73,6 +82,7 @@
  * other deals with the totals. GET /deals/:id/client-history, refreshed live.
  */
 import Money from '~/components/common/Money.vue';
+import { whatsappLink } from '~/components/company/cardLayout';
 import { uploadUrl } from '~/utils/files';
 import { promiseResult } from '~/utils/result';
 import { russianDecline } from '~/utils/text';

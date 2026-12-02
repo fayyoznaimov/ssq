@@ -42,6 +42,7 @@
                 :loading="productsLoading"
                 class="flex-auto"
                 id="products"
+                column-picker
             >
                 <template #actions="{item}">
                     <BaseButtonIcon size="sm" :to="{name: 'lists-products-id', params: {id: item.id}}">
