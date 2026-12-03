@@ -1,7 +1,8 @@
 /**
  * How a card (company, contact, deal) is laid out for this browser: the left panel collapsed to a rail of tab
- * icons (the history takes the width) and the head of the card folded to one line. Remembered per kind of
- * card in localStorage (as PlannedTasks.vue does), nothing on the server.
+ * icons (the history takes the width). Remembered per kind of card in localStorage (as PlannedTasks.vue does),
+ * nothing on the server. The head of a card is the toolbar of the layout (composables/usePageHead.ts): the
+ * cards had a second header of their own under it, the owner crossed it out.
  */
 export type CardKind = "company" | "contact" | "deal";
 
@@ -23,13 +24,10 @@ function writeFlag(key: string, value: boolean) {
 
 export function useCardLayout(kind: CardKind) {
     const panelKey = `card.${kind}.panelCollapsed`;
-    const headerKey = `card.${kind}.headerCollapsed`;
     const panelCollapsed = ref(false);
-    const headerCollapsed = ref(false);
 
     onMounted(() => {
         panelCollapsed.value = readFlag(panelKey);
-        headerCollapsed.value = readFlag(headerKey);
     });
 
     function togglePanel(value?: boolean) {
@@ -37,12 +35,7 @@ export function useCardLayout(kind: CardKind) {
         writeFlag(panelKey, panelCollapsed.value);
     }
 
-    function toggleHeader(value?: boolean) {
-        headerCollapsed.value = typeof value === "boolean" ? value : !headerCollapsed.value;
-        writeFlag(headerKey, headerCollapsed.value);
-    }
-
-    return { panelCollapsed, headerCollapsed, togglePanel, toggleHeader };
+    return { panelCollapsed, togglePanel };
 }
 
 /** Icons of the tabs of the cards, for the rail of a collapsed panel. */

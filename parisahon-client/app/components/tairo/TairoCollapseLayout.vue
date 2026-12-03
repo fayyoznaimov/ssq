@@ -21,12 +21,18 @@
                         :horizontal-scroll="props.horizontalScroll"
                     >
                         <template #title>
-                            <!-- the name of the page, on a phone too; the crumbs only from md (no room on a phone) -->
+                            <!-- the name of the page, on a phone too; the crumbs only from md (no room on a phone).
+                                 An open card adds its line (usePageHead): after the name from md, under it on a phone,
+                                 where the crumbs are not shown; it gives way to the name when the room is short -->
                             <div class="min-w-0">
-                                <span class="block truncate"><slot name="toolbar-title"></slot></span>
+                                <span class="flex min-w-0 items-baseline gap-2">
+                                    <span class="min-w-0 truncate"><slot name="toolbar-title"></slot></span>
+                                    <PageHeadSubtitle class="hidden shrink-[3] md:inline-flex" />
+                                </span>
                                 <BaseBreadcrumb class="breadCrumb hidden md:block" :items="breadcrumb">
                                     <Icon name="ph:arrow-right"></Icon>
                                 </BaseBreadcrumb>
+                                <PageHeadSubtitle class="md:hidden" />
                             </div>
                         </template>
                     </TairoCollapseToolbar>
@@ -39,6 +45,7 @@
 
 
 <script lang="ts" setup>
+import PageHeadSubtitle from '~/components/tairo/PageHeadSubtitle.vue';
 import TairoCollapseNavigation from '~/components/tairo/TairoCollapseNavigation.vue';
 import TairoCollapseToolbar from '~/components/tairo/TairoCollapseToolbar.vue';
 

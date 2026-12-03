@@ -1,125 +1,7 @@
 <template>
+    <!-- the head of a saved contact (name, company, phone, e-mail, Telegram, WhatsApp) is the toolbar of the layout:
+         usePageHead() below. Nothing of its own above the panel and the history -->
     <div class="flex flex-col gap-4 px-4 lg:px-10 lg:h-[calc(100vh-6.4rem)]">
-        <!-- the head of a saved contact: photo, name, company, how to reach them (phone, Telegram, WhatsApp);
-             it folds to one slim line (remembered in this browser, cardLayout.ts) -->
-        <BaseCard
-            v-if="contact.id && headerCollapsed"
-            class="shrink-0 flex items-center gap-3 px-4 py-1.5 min-w-0"
-            data-card-header="collapsed"
-        >
-            <BaseAvatar
-                :src="avatarSrc || undefined"
-                :text="contact.username?.slice(0, 2)"
-                size="xxs"
-                class="shrink-0 bg-primary-400 text-white"
-            />
-            <span class="truncate text-sm font-semibold text-muted-800 dark:text-white">{{ contact.username }}</span>
-            <span
-                v-if="contact.company"
-                class="hidden truncate text-xs text-muted-500 sm:inline dark:text-muted-400"
-            >{{ contact.company.name }}</span>
-            <a
-                v-if="contact.phone"
-                :href="`tel:${telOf(contact.phone)}`"
-                class="ms-auto shrink-0 inline-flex items-center gap-1 text-xs text-primary-600 hover:underline dark:text-primary-300"
-            >
-                <Icon
-                    name="ph:phone"
-                    class="size-3.5"
-                />{{ contact.phone }}
-            </a>
-            <CardHeaderToggle
-                :collapsed="true"
-                :class="contact.phone ? '' : 'ms-auto'"
-                @toggle="toggleHeader(false)"
-            />
-        </BaseCard>
-        <BaseCard
-            v-else-if="contact.id"
-            class="shrink-0 flex flex-col gap-2 p-4 lg:flex-row lg:items-center lg:justify-between"
-            data-card-header="open"
-        >
-            <div class="flex items-start gap-3 min-w-0">
-                <NuxtLink
-                    to="/lists/contacts"
-                    class="lg:hidden mt-0.5 shrink-0 text-muted-500 hover:text-primary-500"
-                    title="К списку контактов"
-                >
-                    <Icon
-                        name="ph:arrow-left"
-                        class="size-5"
-                    />
-                </NuxtLink>
-                <BaseAvatar
-                    :src="avatarSrc || undefined"
-                    :text="contact.username?.slice(0, 2)"
-                    size="sm"
-                    class="shrink-0 bg-primary-400 text-white"
-                    data-contact-avatar
-                />
-                <div class="min-w-0 flex-1">
-                    <h1 class="text-lg font-semibold text-muted-800 dark:text-white break-words">
-                        {{ contact.username }}
-                    </h1>
-                    <p class="text-xs text-muted-500 dark:text-muted-400">
-                        <NuxtLink
-                            v-if="contact.company"
-                            :to="`/lists/companies/${contact.company.id}`"
-                            class="inline-flex items-center gap-1 hover:text-primary-500 hover:underline"
-                        >
-                            <Icon
-                                name="ph:buildings"
-                                class="size-3.5"
-                            />{{ contact.company.name }}
-                        </NuxtLink>
-                        <template v-else>
-                            Без компании
-                        </template>
-                    </p>
-                </div>
-                <CardHeaderToggle
-                    class="lg:hidden"
-                    :collapsed="false"
-                    @toggle="toggleHeader(true)"
-                />
-            </div>
-            <div class="flex flex-col gap-1 lg:items-end">
-                <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm">
-                    <a
-                        v-if="contact.phone"
-                        :href="`tel:${telOf(contact.phone)}`"
-                        class="inline-flex items-center gap-1 text-primary-600 hover:underline dark:text-primary-300"
-                    >
-                        <Icon
-                            name="ph:phone"
-                            class="size-4"
-                        />{{ contact.phone }}
-                    </a>
-                    <a
-                        v-if="contact.email"
-                        :href="`mailto:${contact.email}`"
-                        class="inline-flex items-center gap-1 text-primary-600 hover:underline dark:text-primary-300 break-all"
-                    >
-                        <Icon
-                            name="ph:envelope"
-                            class="size-4"
-                        />{{ contact.email }}
-                    </a>
-                    <CardHeaderToggle
-                        class="hidden lg:flex"
-                        :collapsed="false"
-                        @toggle="toggleHeader(true)"
-                    />
-                </div>
-                <MessengerLookup
-                    :contact-id="contact.id"
-                    :phone="contact.phone"
-                    :telegram="telegramValue"
-                    :whatsapp="!!contact.wa_id"
-                    @found="onMessengerFound"
-                />
-            </div>
-        </BaseCard>
         <!-- one column on a phone (the card, then the history); from lg a row: the card (a third), the fold button
              on the border, the history. Folded, the card is a rail of tab icons (only hidden: what was typed stays) -->
         <div
@@ -166,6 +48,29 @@
                             :error="errors.phone"
                             @input="(e: Event) => onChange('phone', (e.target as HTMLInputElement).value)"
                         />
+                        <!-- by the phone of a saved contact: the photo and the messengers of the number — Telegram /
+                             WhatsApp links when known, «Найти в Telegram и WhatsApp» (POST /users/:id/messenger-lookup) -->
+                        <div
+                            v-if="contact.id"
+                            class="-mt-1 flex items-start gap-3"
+                            data-contact-messengers
+                        >
+                            <BaseAvatar
+                                :src="avatarSrc || undefined"
+                                :text="contact.username?.slice(0, 2)"
+                                size="sm"
+                                class="shrink-0 bg-primary-400 text-white"
+                                data-contact-avatar
+                            />
+                            <MessengerLookup
+                                class="min-w-0 flex-1 pt-1"
+                                :contact-id="contact.id"
+                                :phone="contact.phone"
+                                :telegram="telegramValue"
+                                :whatsapp="!!contact.wa_id"
+                                @found="onMessengerFound"
+                            />
+                        </div>
                         <BaseInput
                             v-model="contact.email"
                             type="email"
@@ -467,10 +372,9 @@ import { confirmTaskPlan } from "~/components/task/taskPlan";
 import ContactDeals from "~/components/company/ContactDeals.vue";
 import CardHistory from "~/components/audit/CardHistory.vue";
 import { phoneOrLocal } from "~/components/company/phone";
-import CardHeaderToggle from "~/components/company/CardHeaderToggle.vue";
 import CardPanelToggle from "~/components/company/CardPanelToggle.vue";
 import CardRail from "~/components/company/CardRail.vue";
-import { isTelegramField, useCardLayout, useEmptyFields } from "~/components/company/cardLayout";
+import { isTelegramField, telegramLink, useCardLayout, useEmptyFields, whatsappLink } from "~/components/company/cardLayout";
 import MessengerLookup, { type MessengerLookupResult } from "~/components/company/MessengerLookup.vue";
 import MoreFieldsToggle from "~/components/company/MoreFieldsToggle.vue";
 import { uploadUrl } from "~/utils/files";
@@ -482,6 +386,7 @@ import MergeContactModal from "~/components/company/MergeContactModal.vue";
 import { useRecordTitle } from "~/components/company/recordTitle";
 import EmailReplyForm from "~/components/mail/EmailReplyForm.vue";
 import { useAsync } from "~/composables/useAsync";
+import { type PageHeadLink, telHref, usePageHead } from "~/composables/usePageHead";
 import { useValidation } from "~/composables/useValidation";
 import { type DealEvent, DealEventType, type DealFile, type Task, type TaskType } from "~/types/deal";
 import type { Filler, FillerValue } from "~/types/filler";
@@ -617,15 +522,13 @@ function onAddtionalFillerValue(idx: number, filler: FillerValue) {
 }
 
 // ---------------------------------------------------------------- the layout of the card
-// the left panel folded to a rail and the head folded to a line (this browser, every contact card)
-const { panelCollapsed, headerCollapsed, togglePanel, toggleHeader } = useCardLayout("contact");
+// the left panel folded to a rail (this browser, every contact card)
+const { panelCollapsed, togglePanel } = useCardLayout("contact");
 const panelFolded = computed(() => !!contact.value.id && panelCollapsed.value);
 function openTab(value: string) {
     activeTab.value = value;
     togglePanel(false);
 }
-// tel: takes the digits and «+» only
-const telOf = (phone: string) => String(phone).replace(/[^\d+]/g, "");
 const isAdmin = computed(() => currentUser.value?.role === UserRole.Admin);
 
 // empty extra fields («Телефон 2», «Почта 2» …) are hidden until «Ещё поля»; a filled, required or typed-in one stays
@@ -760,6 +663,31 @@ useRecordTitle(
     computed(() => (route.params.id === "new" ? null : contact.value?.username)),
     route.params.id === "new" ? "Новый контакт" : "Контакт",
 );
+// after the name in the toolbar: the company; on its right the phone, the e-mail, Telegram (the «Telegram» field)
+// and WhatsApp (the contact writes from it: wa_id) — the card had a second header under the toolbar for these
+usePageHead(() => {
+    if (!contact.value.id) return null;
+    const links: PageHeadLink[] = [];
+    const phone = String(contact.value.phone ?? "").trim();
+    const email = String(contact.value.email ?? "").trim();
+    if (phone) links.push({ key: "phone", icon: "ph:phone", label: phone, href: telHref(phone), title: "Позвонить" });
+    if (email) links.push({ key: "email", icon: "ph:envelope", label: email, href: `mailto:${email}`, title: "Написать письмо" });
+    const tg = telegramLink(telegramValue.value);
+    if (tg) {
+        links.push({
+            key: "telegram", icon: "ph:telegram-logo", label: "Telegram", href: tg, external: true,
+            title: "Открыть в Telegram", color: "text-sky-600 hover:underline dark:text-sky-400",
+        });
+    }
+    const wa = contact.value.wa_id ? whatsappLink(phone) : null;
+    if (wa) {
+        links.push({
+            key: "whatsapp", icon: "ph:whatsapp-logo", label: "WhatsApp", href: wa, external: true,
+            title: "Открыть в WhatsApp", color: "text-emerald-600 hover:underline dark:text-emerald-400",
+        });
+    }
+    return { subtitle: contact.value.company?.name || "Без компании", links };
+});
 
 // «Всё / Переписка / Звонки / Задачи / Изменения» and the search above the feed: the feed again from its newest page
 const historyFilters = ref<HistoryFilters>(emptyHistoryFilters());

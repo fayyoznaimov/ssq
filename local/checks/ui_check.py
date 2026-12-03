@@ -32,6 +32,9 @@ STATIC = [
 NEW_COMPANY = "/lists/companies/new"
 # the name and the client of a row of the deal list are links to the deal (BaseTable row-link)
 DEAL_LINKS = 'table a[href*="/deals/"] span.font-medium'
+# the phone of an open card in the toolbar of the layout (components/tairo/PageHeadLinks.vue): the tel: link from lg,
+# below it one phone-icon button that opens the links as a menu
+HEAD_PHONE = '[data-page-head-links] [data-head-link="phone"]:visible, [data-page-head-links] [data-head-menu]:visible'
 
 
 def check(name, ok, detail=""):
@@ -494,8 +497,10 @@ def card_checks():
     и телефон если они пустые?», «добавить функцию которая скроет и окно чата будет больше», «шапку тоже можно было
     скрыть», «фотки и тг воцап можно найти по номерам»): no field management in the card (it is on «Поля карточек»,
     /settings/fields, the admin has «Настроить поля»); an empty extra field of a contact is hidden under «Ещё поля»,
-    a filled one shows; the button on the border folds the left panel to a rail of tab icons, the head folds to one
-    line, both remembered in the browser; next to the phone of a saved contact «Найти в Telegram и WhatsApp»."""
+    a filled one shows; the button on the border folds the left panel to a rail of tab icons, remembered in the
+    browser; next to the phone of a saved contact «Найти в Telegram и WhatsApp». The card has no header of its own
+    under the toolbar (the owner: «зачем это, сделай сверху»): its line and quick links are in the toolbar of the
+    layout (usePageHead) — the phone link on a PC, one phone-icon menu on a phone, the stage chip of a deal."""
     import secrets
 
     run = secrets.token_hex(3)
@@ -505,7 +510,8 @@ def card_checks():
         admin = one("select id from \"user\" where email = 'admin@gmail.com'")
         empty = one(f"insert into filler (target, field, is_required) values ('user', '{tag}-пусто', false) returning id")
         full = one(f"insert into filler (target, field, is_required) values ('user', '{tag}-поле', false) returning id")
-        company = one(f"insert into company (name, is_old, created_by) values ('{tag} Текстиль', false, {admin}) returning id")
+        company = one(f"insert into company (name, phone, is_old, created_by) values ('{tag} Текстиль', "
+                      f"'+998901000{secrets.randbelow(900) + 100}', false, {admin}) returning id")
         contact = one(f"insert into \"user\" (username, email, phone, role, company_id) values ('{tag}-client', "
                       f"'audit-ui-{run}-card@example.test', '+998900000{secrets.randbelow(900) + 100}', 'ctr_agent', {company or 'null'}) returning id")
         if contact and full:
@@ -541,17 +547,21 @@ def card_checks():
         row = next((r for r in rep or [] if r["size"] == "pc"), {})
         check("company card: a folded panel is remembered (the form is hidden, the history next to the rail)",
               bool(row) and (row.get("probe") or 0) == 0, row.get("probe"))
-        rep, proc = screens([page], SCREEN_CLICK="[data-header-toggle]:visible", SCREEN_PROBE='[data-card-header="collapsed"]',
-                            SCREEN_OUT=out("header"))
+        # the toolbar of the layout carries the phone: a tel: link on a PC, one phone-icon menu on a phone (the links
+        # of the dropdown are not visible until it opens, so the probe is 1 on both sizes); no header under the toolbar
+        rep, proc = screens([page], SCREEN_PROBE=HEAD_PHONE, SCREEN_OUT=out("header"))
         rows = {r["size"]: r for r in rep or []}
-        check("company card: the head folds to one line (PC and phone)",
+        check("company card: the toolbar shows the phone link (PC) and the phone menu (phone)",
               all((rows.get(size) or {}).get("probe") for size in ("pc", "phone")), {k: v.get("probe") for k, v in rows.items()})
 
-        rep, proc = screens([person], SCREEN_PROBE='[data-card-header="open"] [data-messenger-lookup]', SCREEN_OUT=out("contact"))
-        row = next((r for r in rep or [] if r["size"] == "pc"), {})
+        rep, proc = screens([person], SCREEN_PROBE=HEAD_PHONE, SCREEN_OUT=out("contact"))
+        rows = {r["size"]: r for r in rep or []}
+        row = rows.get("pc") or {}
         text = row.get("text") or ""
-        check("contact card: a head with the name and «Найти в Telegram и WhatsApp» by the phone",
-              (row.get("probe") or 0) > 0 and f"{tag}-client" in text, text[:300])
+        check("contact card: the toolbar shows the phone link (PC) and the phone menu (phone)",
+              all((rows.get(size) or {}).get("probe") for size in ("pc", "phone")), {k: v.get("probe") for k, v in rows.items()})
+        check("contact card: the name in the toolbar, «Найти в Telegram и WhatsApp» by the phone in «Общее»",
+              f"{tag}-client" in text and "Найти в Telegram и WhatsApp" in text, text[:300])
         check("contact card: no field management; the empty field under «Ещё поля»; «Настроить поля» for the admin",
               "Обязательное поле" not in text and "Добавить поле" not in text and f"{tag}-пусто" not in text
               and "Ещё поля" in text and "Настроить поля" in text, text[:400])
@@ -573,10 +583,10 @@ def card_checks():
             row = next((r for r in rep or [] if r["size"] == "pc"), {})
             check("deal card: the border button folds the left column to a rail of tab icons",
                   (row.get("probe") or 0) > 0 and not row.get("pageErrors"), row.get("pageErrors") or row.get("probe"))
-            rep, proc = screens([f"/deals/{deal}"], SCREEN_CLICK="[data-header-toggle]:visible", SCREEN_PROBE='[data-card-header="collapsed"]',
-                                SCREEN_OUT=out("deal-header"))
-            row = next((r for r in rep or [] if r["size"] == "pc"), {})
-            check("deal card: the head folds to one line", (row.get("probe") or 0) > 0, row.get("probe"))
+            rep, proc = screens([f"/deals/{deal}"], SCREEN_PROBE="[data-page-head] [data-head-stage]:visible", SCREEN_OUT=out("deal-header"))
+            rows = {r["size"]: r for r in rep or []}
+            check("deal card: the toolbar shows the stage chip after the name (PC and phone)",
+                  all((rows.get(size) or {}).get("probe") for size in ("pc", "phone")), {k: v.get("probe") for k, v in rows.items()})
     finally:
         try:
             one(";".join([

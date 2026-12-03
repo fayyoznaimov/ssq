@@ -21,12 +21,15 @@
             </slot>
         </BaseHeading>
         <div v-if="!app.tairo.collapse?.toolbar?.showTitle" class="ms-auto" />
+        <!-- the quick links of an open card (phone, e-mail, messengers, the next task): composables/usePageHead.ts -->
+        <PageHeadLinks />
         <BaseThemeToggle class="shrink-0" />
         <UserNav :user="user" />
     </div>
 </template>
 
 <script lang="ts" setup>
+import PageHeadLinks from '~/components/tairo/PageHeadLinks.vue';
 import TairoCollapseBurger from '~/components/tairo/TairoCollapseBurger.vue';
 import UserNav from '~/components/tairo/UserNav.vue';
 import type { User } from '~/types/user';

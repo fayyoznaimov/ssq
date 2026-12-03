@@ -1,108 +1,7 @@
 <template>
+    <!-- the head of a saved company (who it is, who leads it, how to reach it, what is next) is the toolbar of the
+         layout: usePageHead() below. Nothing of its own above the panel and the history: they start under the toolbar -->
     <div class="flex flex-col gap-4 px-4 lg:px-10 lg:h-[calc(100vh-6.4rem)]">
-        <!-- the head of a saved company: who it is, who leads it, how to reach it, what is next -->
-        <!-- folded (the arrow on the right, remembered in this browser): one slim line, the history gets the height -->
-        <BaseCard
-            v-if="!isAdd && company.id && headerCollapsed"
-            class="shrink-0 flex items-center gap-3 px-4 py-1.5 min-w-0"
-            data-card-header="collapsed"
-        >
-            <NuxtLink
-                to="/lists/companies"
-                class="lg:hidden shrink-0 text-muted-500 hover:text-primary-500"
-                title="К списку компаний"
-            >
-                <Icon
-                    name="ph:arrow-left"
-                    class="size-4"
-                />
-            </NuxtLink>
-            <span class="truncate text-sm font-semibold text-muted-800 dark:text-white">{{ company.name }}</span>
-            <span class="hidden truncate text-xs text-muted-500 sm:inline dark:text-muted-400">{{ headline }}</span>
-            <a
-                v-if="company.phone"
-                :href="`tel:${telOf(company.phone)}`"
-                class="ms-auto shrink-0 inline-flex items-center gap-1 text-xs text-primary-600 hover:underline dark:text-primary-300"
-            >
-                <Icon
-                    name="ph:phone"
-                    class="size-3.5"
-                />{{ company.phone }}
-            </a>
-            <CardHeaderToggle
-                :collapsed="true"
-                :class="company.phone ? '' : 'ms-auto'"
-                @toggle="toggleHeader(false)"
-            />
-        </BaseCard>
-        <BaseCard
-            v-else-if="!isAdd && company.id"
-            class="shrink-0 flex flex-col gap-2 p-4 lg:flex-row lg:items-center lg:justify-between"
-            data-card-header="open"
-        >
-            <div class="flex items-start gap-3 min-w-0">
-                <NuxtLink
-                    to="/lists/companies"
-                    class="lg:hidden mt-0.5 shrink-0 text-muted-500 hover:text-primary-500"
-                    title="К списку компаний"
-                >
-                    <Icon
-                        name="ph:arrow-left"
-                        class="size-5"
-                    />
-                </NuxtLink>
-                <div class="min-w-0 flex-1">
-                    <h1 class="text-lg font-semibold text-muted-800 dark:text-white break-words">
-                        {{ company.name }}
-                    </h1>
-                    <p class="text-xs text-muted-500 dark:text-muted-400">
-                        {{ headline }}
-                    </p>
-                </div>
-                <!-- phone: the fold button stays at the top right -->
-                <CardHeaderToggle
-                    class="lg:hidden"
-                    :collapsed="false"
-                    @toggle="toggleHeader(true)"
-                />
-            </div>
-            <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm">
-                <a
-                    v-if="company.phone"
-                    :href="`tel:${telOf(company.phone)}`"
-                    class="inline-flex items-center gap-1 text-primary-600 hover:underline dark:text-primary-300"
-                >
-                    <Icon
-                        name="ph:phone"
-                        class="size-4"
-                    />{{ company.phone }}
-                </a>
-                <a
-                    v-if="company.email"
-                    :href="`mailto:${company.email}`"
-                    class="inline-flex items-center gap-1 text-primary-600 hover:underline dark:text-primary-300 break-all"
-                >
-                    <Icon
-                        name="ph:envelope"
-                        class="size-4"
-                    />{{ company.email }}
-                </a>
-                <span
-                    v-if="summary?.next_task"
-                    class="inline-flex items-center gap-1 text-muted-600 dark:text-muted-300"
-                >
-                    <Icon
-                        name="ph:calendar-check"
-                        class="size-4"
-                    />{{ nextTaskText }}
-                </span>
-                <CardHeaderToggle
-                    class="hidden lg:flex"
-                    :collapsed="false"
-                    @toggle="toggleHeader(true)"
-                />
-            </div>
-        </BaseCard>
         <!-- no column gaps below lg: 11 gaps of 2rem were wider than a phone and pushed the card off the right edge.
              From lg a row: the form (a third), the fold button on the border, the history; the form folded to
              a rail of tab icons gives the history the width (remembered in this browser, cardLayout.ts) -->
@@ -377,7 +276,6 @@ import CardRecognition, { type RecognitionResult } from "~/components/company/Ca
 import CompanyDeals from "~/components/company/CompanyDeals.vue";
 import CompanyFeed from "~/components/company/CompanyFeed.vue";
 import CardHistory from "~/components/audit/CardHistory.vue";
-import CardHeaderToggle from "~/components/company/CardHeaderToggle.vue";
 import CardPanelToggle from "~/components/company/CardPanelToggle.vue";
 import CardRail from "~/components/company/CardRail.vue";
 import { useCardLayout, useEmptyFields } from "~/components/company/cardLayout";
@@ -386,6 +284,7 @@ import CompanySources from "~/components/company/CompanySources.vue";
 import CtrAgentForm from "~/components/company/CtrAgentForm.vue";
 import BaseCheckbox from "~/components/form/BaseCheckbox.vue";
 import { useAsync } from "~/composables/useAsync";
+import { type PageHeadLink, telHref, usePageHead } from "~/composables/usePageHead";
 import { useValidation } from "~/composables/useValidation";
 import type { FillersCreate } from "~/types/filler";
 import { type Company, type User,UserRole } from "~/types/user";
@@ -445,9 +344,8 @@ const formRef = ref<HTMLFormElement>();
 // the key of an extra field in the schema and in `errors`
 const fillerKey = (filler: { id: number }) => `filler-${filler.id}`;
 
-// the left panel folded to a rail and the head folded to a line (this browser, every company card);
-// a new company is always shown whole
-const { panelCollapsed, headerCollapsed, togglePanel, toggleHeader } = useCardLayout("company");
+// the left panel folded to a rail (this browser, every company card); a new company is always shown whole
+const { panelCollapsed, togglePanel } = useCardLayout("company");
 const panelFolded = computed(() => !isAdd && panelCollapsed.value);
 function openTab(value: string) {
     activeTab.value = value;
@@ -680,7 +578,7 @@ async function removeCompany() {
     navigateTo("/lists/companies");
 }
 
-// ---------------------------------------------------------------- the head of the card
+// ---------------------------------------------------------------- the head of the card: the toolbar of the layout
 type CardSummary = {
     deal_count: number;
     open_deal_count: number;
@@ -705,10 +603,20 @@ const nextTaskText = computed(() => {
     if (!task) return "";
     return `${task.start_time ? shortDate(task.start_time) + " — " : ""}${task.label}`;
 });
-// tel: takes the digits and «+» only
-const telOf = (phone: string) => String(phone).replace(/[^\d+]/g, "");
 
 useRecordTitle(computed(() => (isAdd ? null : company.value.name)), isAdd ? "Новая компания" : "Компания");
+// after the name in the toolbar: «Старый клиент · ведёт … · сделок нет»; on its right the phone, the e-mail
+// and the next task (the owner: «зачем это, сделай сверху» about a second header under the toolbar)
+usePageHead(() => {
+    if (isAdd || !company.value.id) return null;
+    const links: PageHeadLink[] = [];
+    const phone = String(company.value.phone ?? "").trim();
+    const email = String(company.value.email ?? "").trim();
+    if (phone) links.push({ key: "phone", icon: "ph:phone", label: phone, href: telHref(phone), title: "Позвонить" });
+    if (email) links.push({ key: "email", icon: "ph:envelope", label: email, href: `mailto:${email}`, title: "Написать письмо" });
+    if (nextTaskText.value) links.push({ key: "task", icon: "ph:calendar-check", label: nextTaskText.value, title: "Ближайшая задача" });
+    return { subtitle: headline.value, links };
+});
 
 async function loadCompany() {
     await runCompany(companiesService.get(route.params.id as string).exec());

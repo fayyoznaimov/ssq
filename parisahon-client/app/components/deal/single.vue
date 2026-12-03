@@ -1,9 +1,11 @@
 <template>
     <!-- phone: one column — the client, then the conversation (what a manager opens the deal for),
          then the deal's fields; from lg: client + fields on the left (4), the history on the right (8) -->
-    <!-- from lg a row: the left column (a third: the head, then the tabs), the fold button on the border, the
-         history. The left column folds to a rail of tab icons and the head to one line (this browser, cardLayout.ts);
-         on a phone the left column is no box of its own (display: contents): its parts are cells of the grid -->
+    <!-- from lg a row: the left column (a third: the deal header, the client, then the tabs), the fold button on
+         the border, the history. The left column folds to a rail of tab icons (this browser, cardLayout.ts);
+         on a phone the left column is no box of its own (display: contents): its parts are cells of the grid.
+         The name of the deal, its № with the stage and «ждёт ответа», and the client's phone are in the toolbar
+         of the layout (usePageHead below): the card had a second header of its own under it -->
     <div
         class="grid grid-cols-12 gap-x-0 gap-y-6 lg:flex lg:h-[calc(100vh-6.4rem)]"
         :class="route.params.id ? 'lg:gap-0' : 'lg:gap-8'"
@@ -13,25 +15,10 @@
             :class="panelFolded ? 'lg:hidden' : 'lg:flex'"
             data-card-panel
         >
-        <section class="order-1 col-span-12 min-w-0 lg:order-none lg:shrink-0 lg:pb-2">
-            <DealSlimHeader
-                v-if="route.params.id && headerCollapsed"
-                :title="dealTitle"
-                :summary="summary"
-                data-card-header="collapsed"
-            >
-                <CardHeaderToggle :collapsed="true" @toggle="toggleHeader(false)" />
-            </DealSlimHeader>
-            <div v-else data-card-header="open">
-                <div class="flex items-start gap-2">
-                    <!-- the name is the field «Название сделки» of the form (main-tab.vue); the heading only shows it -->
-                    <BaseHeading size="lg" as="h1" class="min-w-0 flex-1 break-words">{{ dealTitle }}</BaseHeading>
-                    <CardHeaderToggle v-if="route.params.id" :collapsed="false" @toggle="toggleHeader(true)" />
-                </div>
-                <!-- №, the stage and days in it, the source, «клиент ждёт ответа», the reason of a loss (components/history) -->
-                <DealHeader v-if="route.params.id" :summary="summary" class="mt-1" @ask-lost="askLost" />
-                <ClientBlock v-if="route.params.id" :deal-id="route.params.id as string" class="mt-3 mb-2" />
-            </div>
+        <section v-if="route.params.id" class="order-1 col-span-12 min-w-0 lg:order-none lg:shrink-0 lg:pb-2">
+            <!-- №, the stage and days in it, the source, «клиент ждёт ответа», the reason of a loss (components/history) -->
+            <DealHeader :summary="summary" @ask-lost="askLost" />
+            <ClientBlock :deal-id="route.params.id as string" class="mt-3 mb-2" />
         </section>
         <!-- from lg the column scrolls by itself (a visible scrollbar), «Сохранить» stays at its bottom;
              phone: a new deal starts with its fields, a saved one with its conversation -->
@@ -78,13 +65,6 @@
             class="lg:order-none col-span-12 flex flex-col min-w-0 lg:flex-1 lg:min-h-0"
             :class="route.params.id ? 'order-2' : 'order-3'"
         >
-            <!-- the left panel is folded: the deal is still named above its history -->
-            <DealSlimHeader
-                v-if="panelFolded"
-                class="mb-2 hidden shrink-0 lg:flex"
-                :title="dealTitle"
-                :summary="summary"
-            />
             <EventsList
                 v-model:filters="historyFilters"
                 v-model:scope="historyScope"
@@ -234,11 +214,11 @@ import { promiseResult } from '~/utils/result';
 
 import MessengerComposerStatus from '~/components/whatsapp/MessengerComposerStatus.vue';
 import ClientBlock from './ClientBlock.vue';
-import DealSlimHeader from './DealSlimHeader.vue';
-import CardHeaderToggle from '~/components/company/CardHeaderToggle.vue';
 import CardPanelToggle from '~/components/company/CardPanelToggle.vue';
 import CardRail from '~/components/company/CardRail.vue';
-import { useCardLayout } from '~/components/company/cardLayout';
+import { useCardLayout, whatsappLink } from '~/components/company/cardLayout';
+import { useRecordTitle } from '~/components/company/recordTitle';
+import { type PageHeadLink, telHref, usePageHead } from '~/composables/usePageHead';
 import FilesTab from './files-tab.vue';
 import CardHistory from '~/components/audit/CardHistory.vue';
 import MainTab from './main-tab.vue';
@@ -246,7 +226,7 @@ import DealAiPanel from '~/components/ai/DealAiPanel.vue';
 import { useDealAi } from '~/composables/useDealAi';
 import DealHeader from '~/components/history/DealHeader.vue';
 import LostReasonModal from '~/components/history/LostReasonModal.vue';
-import { type DealSummary, type HistoryFilters, emptyHistoryFilters, historyQuery } from '~/components/history/history';
+import { type DealSummary, type HistoryFilters, daysText, emptyHistoryFilters, historyQuery, waitText } from '~/components/history/history';
 import { askLostReason } from '~/components/history/lostReason';
 import type { PaginatedResponse } from '~/types/generics';
 
@@ -307,9 +287,8 @@ const task = ref<Partial<Task>>({
 
 // the tab of the left column (the rail of a folded column opens one)
 const activeTab = ref('main');
-// the left column folded to a rail and the head folded to one line (this browser, every deal card);
-// a new deal is always shown whole
-const { panelCollapsed, headerCollapsed, togglePanel, toggleHeader } = useCardLayout('deal');
+// the left column folded to a rail (this browser, every deal card); a new deal is always shown whole
+const { panelCollapsed, togglePanel } = useCardLayout('deal');
 const panelFolded = computed(() => !!route.params.id && panelCollapsed.value);
 function openTab(value: string) {
     activeTab.value = value;
@@ -344,7 +323,8 @@ const { run: runDeal, data: deal } = useAsync<Deal>({
     deal_products: [],
 });
 
-// «Новая сделка» until it is saved; a deal without a name shows its number
+// «Новая сделка» until it is saved; a deal without a name shows its number. The name is the field «Название
+// сделки» of the form (main-tab.vue); the toolbar of the layout shows it (the last crumb and the tab too)
 const dealTitle = computed(() => {
     const label = String(deal.value.label ?? '').trim();
     if (label) return label;
@@ -980,6 +960,53 @@ const replyEmails = computed(() => {
 
 watchEffect(() => {
     if (!toEmail.value && replyEmails.value.length) toEmail.value = replyEmails.value[0];
+});
+
+// ---------------------------------------------------------------- the head of the card: the toolbar of the layout
+// the name of the deal in the toolbar (the last crumb and the tab too; «Новая сделка» on /deals/new)
+useRecordTitle(computed(() => (route.params.id ? dealTitle.value : null)), 'Новая сделка');
+// after the name: «№ 12 [stage] на этапе 3 дня [клиент ждёт ответа 2 ч]»; on the right the client's phone, e-mail,
+// WhatsApp and the next open task of the deal (the card had a second header of its own under the toolbar for these)
+usePageHead(() => {
+    if (!route.params.id) return null;
+    const s = summary.value;
+    const links: PageHeadLink[] = [];
+    const contacts = (deal.value.ctr_agents ?? []) as any[];
+    const withPhone = contacts.find((c) => String(c.phone ?? '').trim());
+    const phone = String(withPhone?.phone ?? deal.value.company?.phone ?? '').trim();
+    if (phone) links.push({ key: 'phone', icon: 'ph:phone', label: phone, href: telHref(phone), title: withPhone ? `Позвонить: ${withPhone.username}` : 'Позвонить' });
+    const email = replyEmails.value[0];
+    if (email) links.push({ key: 'email', icon: 'ph:envelope', label: email, href: `mailto:${email}`, title: 'Написать письмо' });
+    const waContact = contacts.find((c) => c.wa_id && whatsappLink(c.phone));
+    if (waContact) {
+        links.push({
+            key: 'whatsapp', icon: 'ph:whatsapp-logo', label: 'WhatsApp', href: whatsappLink(waContact.phone)!, external: true,
+            title: `Открыть в WhatsApp: ${waContact.username}`, color: 'text-emerald-600 hover:underline dark:text-emerald-400',
+        });
+    }
+    const next = (tasks.value.data ?? [])
+        .filter((t) => !t.closed_at)
+        .sort((a, b) => String(a.start_time ?? '').localeCompare(String(b.start_time ?? '')))[0];
+    if (next) {
+        const when = next.start_time
+            ? new Date(next.start_time).toLocaleString('ru-RU', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) + ' — '
+            : '';
+        links.push({ key: 'task', icon: 'ph:calendar-check', label: when + next.label, title: 'Ближайшая задача' });
+    }
+    if (!s) return { links };
+    return {
+        subtitle: `№ ${s.display_id}`,
+        stage: s.stage,
+        stageNote: s.stage ? `на этапе ${daysText(s.days_in_stage)}` : undefined,
+        badges: s.waiting
+            ? [{
+                key: 'waiting', icon: 'ph:hourglass-medium', tone: 'danger' as const,
+                text: `клиент ждёт ответа ${waitText(s.waiting.minutes)}`,
+                title: 'Последним написал клиент: ' + new Date(s.waiting.since).toLocaleString('ru-RU'),
+            }]
+            : [],
+        links,
+    };
 });
 
 provide('commentScrollRef', commentScrollRef);
