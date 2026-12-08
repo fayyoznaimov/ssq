@@ -124,3 +124,47 @@ test('SentStore: a message sent from the CRM can be given to WhatsApp again (get
   assert.equal(store.get({ id: 'ID1' }), undefined)
   await sleep(0)
 })
+
+test('InboxJournal: a message the service failed on stays, is counted and is tried again after a restart (WA-02)', async () => {
+  const dir = await tempDir()
+  const key = newKey()
+  const file = path.join(dir, 'inbox.json')
+  const msg = waMessage({ id: 'F1' })
+  const journal = new InboxJournal({ file, key, logger: silent })
+  await journal.add(5, msg)
+  assert.equal(await journal.fail(5, msg, new Error('boom')), 1)
+  assert.equal(journal.failedCount, 1)
+  assert.equal(journal.take(5, msg), true)
+  assert.equal(journal.take(5, msg), false) // once
+  assert.equal(await journal.fail(5, msg, new Error('boom')), 2)
+
+  const after = new InboxJournal({ file, key, logger: silent })
+  await after.load()
+  assert.equal(after.failedCount, 1)
+  assert.equal(after.takeOld(5)[0].key.id, 'F1')
+  await after.done(5, msg)
+  assert.equal(after.failedCount, 0)
+  assert.equal(after.size, 0)
+})
+
+test('a message the service fails on is not lost: it stays in the inbox journal and /health counts it (WA-02)', async (t) => {
+  const h = await harness(t)
+  const sock = await connected(h)
+  const journal = new InboxJournal({ file: path.join(h.config.sessionsDir, 'inbox.json'), key: h.key, logger: silent })
+  h.manager.journal = journal
+  const original = h.manager.handleMessage.bind(h.manager)
+  let failing = true
+  h.manager.handleMessage = async (s, m) => { if (failing) throw new TypeError('unexpected format'); return original(s, m) }
+  sock.emit('messages.upsert', { type: 'notify', messages: [waMessage({ id: 'BAD1', message: { conversation: 'Нужен счёт' } })] })
+  await waitFor(() => journal.failedCount === 1)
+  assert.equal(journal.size, 1)
+  assert.equal(h.crm.requests.length, 0)
+  assert.equal((await h.api('GET', '/health', undefined, null)).body.inbox_failed, 1)
+  // fixed: the next try hands it to the CRM and crosses it out
+  failing = false
+  assert.equal(journal.take(5, waMessage({ id: 'BAD1' })), true)
+  h.manager.enqueue(h.manager.sessions.get(5), waMessage({ id: 'BAD1', message: { conversation: 'Нужен счёт' } }), true)
+  await waitFor(() => h.crm.requests.length === 1)
+  await waitFor(() => journal.size === 0)
+  assert.equal(h.crm.requests[0].body.text, 'Нужен счёт')
+})

@@ -35,6 +35,8 @@ const RECONNECT_SEC = [2, 5, 10, 30, 60, 120, 300]
 const TERMINAL = new Set([DisconnectReason.loggedOut, DisconnectReason.forbidden, DisconnectReason.multideviceMismatch])
 const PAIRING_REPLY_MS = 8000
 const SEND_KEEP_MS = 15 * 60 * 1000
+// tries of a message the service failed on within one run (then at every start, see InboxJournal.fail)
+const RETRY_TRIES = 7
 
 /** 428 -> 'connectionClosed 428': why a linked number is down, for the CRM. */
 export function disconnectText(code) {
@@ -47,6 +49,7 @@ class BoundedSet {
   constructor(max) { this.max = max; this.map = new Map() }
   add(v) { this.map.delete(v); this.map.set(v, true); if (this.map.size > this.max) this.map.delete(this.map.keys().next().value) }
   has(v) { return this.map.has(v) }
+  delete(v) { return this.map.delete(v) }
 }
 
 class Session {
@@ -189,6 +192,8 @@ export class SessionManager {
       states,
       problems,
       inbox: this.journal?.size ?? 0,
+      // messages the service itself failed on, kept in the journal and tried again (WA-02): the watchdog alarms
+      inbox_failed: this.journal?.failedCount ?? 0,
       // false: no working ffmpeg (voice messages stay .ogg); null: not checked (tests)
       ffmpeg: this.config?.ffmpegOk ?? null,
     }
@@ -611,16 +616,35 @@ export class SessionManager {
       !reasonToSkip(msg, { sinceSec: s.sinceSec, ownIds: s.ownIds, selfUsers: s.selfUsers() }))
     if (journaled && !fromJournal) this.journal.add(s.userId, msg)
     s.pending += 1
+    let failure = null
     s.queue = s.queue
       .then(() => this.handleMessage(s, msg))
       .catch((error) => {
-        this.logger.error({ err: error }, `user ${s.userId}: message ${shortId(msg?.key?.id)} not processed`)
+        failure = error || new Error('failed')
+        // the same message may come again (journal, retry): it must not look «already seen»
+        s.seen.delete(`${msg?.key?.remoteJid}/${msg?.key?.id}`)
+        this.logger.error({ err: error }, `user ${s.userId}: message ${shortId(msg?.key?.id)} not processed` +
+          (journaled ? ', kept in the inbox journal for another try' : ''))
       })
       .finally(() => {
         s.pending -= 1
-        if (journaled) return this.journal.done(s.userId, msg)
-        return undefined
+        if (!journaled) return undefined
+        // a failed message is never crossed out of the journal (WA-02): it is tried again
+        if (failure) return this.journal.fail(s.userId, msg, failure).then((tries) => this.retryLater(s.userId, msg, tries))
+        return this.journal.done(s.userId, msg)
       })
+  }
+
+  /** Another try of a message the service failed on: 1, 2, 4 … 60 minutes later; after that at the next start. */
+  retryLater(userId, msg, tries) {
+    if (!tries || tries >= RETRY_TRIES) return
+    const timer = setTimeout(() => {
+      const s = this.sessions.get(userId)
+      // not connected now: the message stays in the journal and is taken when the number connects again
+      if (this.stopping || !s || s.closing || s.status !== 'connected' || !s.sock) return
+      if (this.journal?.take(userId, msg)) this.enqueue(s, msg, true)
+    }, Math.min(60_000 * 2 ** (tries - 1), 3_600_000))
+    timer.unref?.()
   }
 
   async handleMessage(s, msg) {
@@ -798,7 +822,7 @@ export class SessionManager {
     this.logger.info(`user ${a.userId}: late send ${shortId(payload.wa_message_id)} recorded in the CRM: ${result ? result.status || 'ok' : 'queued'}`)
   }
 
-  /** POST /send. Returns { message_ids } or throws SendError. `ctx.jid` = the chat it went to. */
+  /** POST /send. Returns { message_ids, jid } or throws SendError. `ctx.jid` = the chat it went to. */
   async send({ userId, toPhone, toWaId, text, files }, ctx = {}) {
     const s = this.sessions.get(userId)
     if (!s || s.status !== 'connected' || !s.sock) {
@@ -867,10 +891,12 @@ export class SessionManager {
       if (body.trim()) await sendOne({ text: body })
     } catch (error) {
       this.logger.error({ err: error }, `user ${userId}: send to ${maskPhone(digits || toWaId)} failed after ${ids.length} message(s)`)
-      throw new ServiceError(502, 'send failed', `WhatsApp не принял сообщение: ${error.message}`, { message_ids: ids })
+      throw new ServiceError(502, 'send failed', `WhatsApp не принял сообщение: ${error.message}`, { message_ids: ids, jid: ids.length ? jidNormalizedUser(jid) : null })
     }
     this.logger.info(`user ${userId}: sent ${ids.length} message(s) to ${maskPhone(digits || toWaId)}`)
-    return { message_ids: ids }
+    // jid = the chat it really went to (checked by onWhatsApp or the chat the client wrote from): the CRM keeps
+    // this one as the contact's wa_id, never one made up from the card's phone (WA-01)
+    return { message_ids: ids, jid: jidNormalizedUser(jid) }
   }
 }
 

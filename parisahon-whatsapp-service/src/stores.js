@@ -137,7 +137,11 @@ export class InboxJournal {
     for (const item of data.items || []) {
       if (!item?.packed?.key?.id || !Number.isInteger(item.userId)) continue
       // a message of a number that never came back within a week: nothing can be done with it any more
-      if (!(item.at > limit)) { dropped += 1; continue }
+      if (!(item.at > limit)) {
+        dropped += 1
+        if (item.attempts) this.logger?.error(`inbox: a message the service failed on ${item.attempts} time(s) is forgotten after a week: ${item.error}`)
+        continue
+      }
       this.items.set(`${item.userId}/${item.packed.key.remoteJid}/${item.packed.key.id}`, { ...item, old: true })
     }
     if (dropped) this.logger?.warn(`inbox: ${dropped} message(s) older than a week forgotten`)
@@ -157,6 +161,35 @@ export class InboxJournal {
   done(userId, msg) {
     if (!this.items.delete(journalKey(userId, msg))) return Promise.resolve()
     return this.save()
+  }
+
+  /**
+   * The service failed on this message (a bug, an unexpected format): it stays in the journal for another
+   * try (later in this run, and at every start) instead of being lost (WA-02). Returns the number of tries.
+   */
+  async fail(userId, msg, error) {
+    const item = this.items.get(journalKey(userId, msg))
+    if (!item) return 0
+    item.attempts = (item.attempts || 0) + 1
+    item.error = String(error?.message || error || 'error').slice(0, 300)
+    item.old = true
+    await this.save()
+    return item.attempts
+  }
+
+  /** A failed message taken for another try now; false when it is already being handled (or gone). */
+  take(userId, msg) {
+    const item = this.items.get(journalKey(userId, msg))
+    if (!item || !item.old) return false
+    item.old = false
+    return true
+  }
+
+  /** Messages the service failed on and still keeps: /health shows them, the server watchdog alarms. */
+  get failedCount() {
+    let n = 0
+    for (const item of this.items.values()) if (item.attempts) n += 1
+    return n
   }
 
   /** The messages of the last run for this user (handled again once its socket is open), taken out of the "old" set. */
@@ -184,7 +217,10 @@ export class InboxJournal {
   }
 
   save() {
-    return this.box.write({ v: 2, items: [...this.items.values()].map(({ userId, packed, at }) => ({ userId, packed, at })) })
+    return this.box.write({
+      v: 2,
+      items: [...this.items.values()].map(({ userId, packed, at, attempts, error }) => ({ userId, packed, at, ...(attempts ? { attempts, error } : {}) })),
+    })
   }
 }
 

@@ -162,12 +162,12 @@ export class WhatsAppService {
     const ids: string[] = Array.isArray(payload.message_ids) ? payload.message_ids : [];
     if (payload.pending) return this.pending(request_id);
     if (answer.status < 300) {
-      const saved = ids.length ? await this.record(me, contact, deal?.id ?? null, ids, text, outFiles) : null;
+      const saved = ids.length ? await this.record(me, contact, deal?.id ?? null, ids, text, outFiles, payload.jid) : null;
       return { message_ids: ids, request_id, ...(saved ?? {}) };
     }
     if (ids.length) {
       // files go first, then the text: what went out before WhatsApp refused the rest
-      await this.record(me, contact, deal?.id ?? null, ids, ids.length > outFiles.length ? text : '', outFiles.slice(0, ids.length));
+      await this.record(me, contact, deal?.id ?? null, ids, ids.length > outFiles.length ? text : '', outFiles.slice(0, ids.length), payload.jid);
       const total = outFiles.length + (text.trim() ? 1 : 0);
       throw new HttpException(
         { message: `Отправлено частично (${ids.length} из ${total}): ${payload.message || 'WhatsApp не принял остальное'}`, message_ids: ids, request_id },
@@ -186,11 +186,17 @@ export class WhatsAppService {
     };
   }
 
-  private async record(me: AuthUser, contact: User, dealId: number | null, ids: string[], text: string, files: { name: string; path: string; type: string }[]) {
+  /**
+   * The sent message in the deal's history. jid = the chat the service really sent to (WA-01): it becomes the
+   * contact's wa_id when the card had none. Never a JID made up from the card's phone: a number typed as
+   * «90 123 45 67» would give a chat that does not exist and every later message would go nowhere.
+   */
+  private async record(me: AuthUser, contact: User, dealId: number | null, ids: string[], text: string, files: { name: string; path: string; type: string }[], jid?: unknown) {
+    const sentTo = typeof jid === 'string' && /^[0-9]{5,20}@(s\.whatsapp\.net|lid)$/.test(jid) ? jid : null;
     return this.inbox.receive(
       {
         agent_id: me.sub,
-        chat: { wa_id: contact.wa_id || `${String(contact.phone ?? '').replace(/\D/g, '')}@s.whatsapp.net`, phone: contact.phone },
+        chat: { wa_id: contact.wa_id || sentTo || '', phone: contact.phone },
         wa_message_id: ids[ids.length - 1],
         text,
         outgoing: true,

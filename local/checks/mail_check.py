@@ -729,6 +729,42 @@ def main():
         "manager": manager, "company_id": company_id, "events_for": events_for,
     })
 
+    # ----------------------------------------------------------------- MAIL-R2
+    section("MAIL-R2: a letter moved into INBOX by hand (old arrival date, new uid) is fetched")
+    inbox = env("EMAIL_MAIN_MAILBOX") or "INBOX"
+    s_rescued, s_fresh = P + "-rescued-from-spam", P + "-fresh-inbox"
+    mid_rescued, mid_fresh = "<%s-rescued@%s>" % (P, DOMAIN), "<%s-fresh@%s>" % (P, DOMAIN)
+    old_date = "Mon, 01 Dec 2025 10:00:00 +0500"
+    node("""await ensureFolders();
+      step = 'append old spam';
+      await c.append(F.spam, raw(%s), [], new Date('2025-12-01T05:00:00Z'));
+      await append(F.inbox, %s);
+      out.ok = true;""" % (
+        json.dumps({"from": client_email, "to": shared, "subject": s_rescued, "date": old_date, "messageId": mid_rescued}),
+        json.dumps({"from": client_email, "to": shared, "subject": s_fresh, "date": "Mon, 08 Dec 2026 10:00:00 +0500", "messageId": mid_fresh})))
+    sync()
+    check("the old letter is in the CRM as spam, the fresh one in INBOX",
+          count("SELECT count(*) FROM email WHERE subject = %s AND is_spam AND deleted_at IS NULL" % q(s_rescued)) == 1
+          and count("SELECT count(*) FROM email WHERE subject = %s AND from_mailbox = %s" % (q(s_fresh), q(inbox))) == 1,
+          sql("SELECT from_mailbox, is_spam, deleted_at FROM email WHERE subject IN (%s, %s)" % (q(s_rescued), q(s_fresh))))
+    # webmail «Не спам»: the same letter lands in INBOX with its OLD arrival date and a new uid, and leaves Spam
+    node("""step = 'rescue';
+      await c.append(F.inbox, raw(%s), [], new Date('2025-12-01T05:00:00Z'));
+      const lock = await c.getMailboxLock(F.spam);
+      try {
+        const uids = (await c.search({ header: { 'message-id': %s } }, { uid: true })) || [];
+        if (uids.length) await c.messageDelete(uids, { uid: true });
+      } finally { lock.release(); }
+      out.ok = true;""" % (
+        json.dumps({"from": client_email, "to": shared, "subject": s_rescued, "date": old_date, "messageId": mid_rescued}),
+        json.dumps(mid_rescued)))
+    status, _ = sync()
+    check("after «Не спам» in webmail the letter is fetched from INBOX and shown, its spam copy is hidden",
+          status == 200
+          and count("SELECT count(*) FROM email WHERE subject = %s AND from_mailbox = %s AND NOT is_spam AND deleted_at IS NULL" % (q(s_rescued), q(inbox))) == 1
+          and count("SELECT count(*) FROM email WHERE subject = %s AND is_spam AND deleted_at IS NULL" % q(s_rescued)) == 0,
+          sql("SELECT from_mailbox, is_spam, deleted_at FROM email WHERE subject = %s ORDER BY id" % q(s_rescued)))
+
     # ================================================================= client
     section("Client")
     modal = read_file(CLIENT, os.path.join("components", "mail", "AddContactModal.vue"))

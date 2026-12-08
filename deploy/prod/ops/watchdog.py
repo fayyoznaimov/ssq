@@ -137,6 +137,12 @@ def outbox_checks(key, name, data):
         not grew_at or now - grew_at > 86400,
         f"{name}: CRM отказалась принять сообщения клиентов (всего отложено {rejected}); они сохранены в сервисе, подробности в его журнале",
     )
+    # WhatsApp: messages the service itself failed on (kept in its inbox journal and tried again)
+    failed = int(data.get("inbox_failed") or 0)
+    checks[f"{key}_inbox_failed"] = (
+        not failed,
+        f"{name}: сервис не смог обработать {failed} сообщ. клиентов; они сохранены и повторяются, подробности в его журнале",
+    )
 
 
 def env(key):

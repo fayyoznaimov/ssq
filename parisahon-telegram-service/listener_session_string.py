@@ -21,7 +21,11 @@
   - a session that fails to start for another reason (network) is retried every SESSION_RETRY_SEC;
   - the client's profile photo goes with the first message of a chat, then at most once a day and only
     when it changed (helpers/profile_photo.py, chat.photo);
-  - POST /resolve-phone, /resolve-name, GET /download and POST /logout of app.py come through the same queue.
+  - POST /resolve-phone, /resolve-name, GET /download and POST /logout of app.py come through the same queue;
+  - Pyrogram does not fetch the updates missed while a client was not listening (a deploy, a crash, a network
+    drop): the newest message id handed over per chat is kept in sqlite (chat_marks), and at every start and
+    every CATCHUP_SEC the recent dialogs are compared with it; what is newer goes through handle() like a live
+    message (the API never saves the same message twice), see catch_up() (TG-R1).
 Call recordings from the recorder's folders go to the API too (POST /calls/upload).
 """
 import asyncio
@@ -42,7 +46,7 @@ load_dotenv()  # take environment variables from .env.
 from helpers import config  # noqa: E402  (after load_dotenv)
 from helpers import media_download, media_type_handler, message_handler, name_lookup, phone_lookup, profile_photo, session_crypto, session_state  # noqa: E402
 from helpers.api_client import CrmApi  # noqa: E402
-from helpers.chat_filter import iso_date, message_payload, peer_of, reason_to_skip  # noqa: E402
+from helpers.chat_filter import chat_type_is_private, iso_date, message_payload, peer_of, reason_to_skip  # noqa: E402
 from helpers.file import File  # noqa: E402
 from helpers.Logger import Logger  # noqa: E402
 from helpers.call_recordings_handler import check_for_existing_recordings  # noqa: E402
@@ -57,6 +61,12 @@ REVOKED_ERRORS = {
 }
 UNKNOWN_PEER_ERRORS = {"PeerIdInvalid", "UserIdInvalid", "ChatIdInvalid", "ChannelInvalid"}
 PEERS_SAVE_SEC = 600
+# missed messages (TG-R1): how often the recent dialogs are checked, how many, how far back in one chat
+CATCHUP_SEC = int(os.environ.get("TELEGRAM_CATCHUP_SEC", "600"))
+CATCHUP_DIALOGS = int(os.environ.get("TELEGRAM_CATCHUP_DIALOGS", "100"))
+CATCHUP_PER_CHAT = 100
+MARKS_SAVE_SEC = 30
+SINCE_KEY = 0  # chat_marks row: when the last full check started (epoch seconds), the edge for chats never seen
 SEND_DONE_KEEP_SEC = 900
 
 
@@ -93,6 +103,9 @@ download_tasks: Set[asyncio.Task] = set()        # running GET /download streams
 send_tasks: Set[asyncio.Task] = set()            # messages from the CRM being sent
 user_locks: Dict[int, asyncio.Lock] = {}         # one send queue per manager
 shared = {"states": None, "results": None, "lock": None, "done": None}
+chat_marks: Dict[int, Dict[int, int]] = {}       # user_id -> chat id -> newest message id handed over (TG-R1)
+marks_dirty: Set[int] = set()                    # user_ids whose marks are not in sqlite yet
+catchup_tasks: Dict[int, asyncio.Task] = {}      # user_id -> a running catch_up()
 
 
 def recordings_enabled() -> bool:
@@ -168,6 +181,12 @@ def init_db() -> None:
                 username TEXT, phone_number TEXT, updated_at REAL, PRIMARY KEY (user_id, peer_id)
             )
         ''')
+        # the newest message handed over in each chat: what came while not listening is fetched (TG-R1)
+        conn.execute('''
+            CREATE TABLE IF NOT EXISTS chat_marks (
+                user_id INTEGER NOT NULL, chat_id INTEGER NOT NULL, last_id INTEGER NOT NULL, PRIMARY KEY (user_id, chat_id)
+            )
+        ''')
         conn.commit()
         session_state.ensure_columns(conn)
     finally:
@@ -198,9 +217,12 @@ def delete_session_rows(user_id: int) -> None:
     try:
         conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
         conn.execute("DELETE FROM peers WHERE user_id = ?", (user_id,))
+        conn.execute("DELETE FROM chat_marks WHERE user_id = ?", (user_id,))
         conn.commit()
     finally:
         conn.close()
+    chat_marks.pop(user_id, None)
+    marks_dirty.discard(user_id)
 
 
 async def restore_peers(client: Client, user_id: int) -> int:
@@ -243,6 +265,116 @@ def save_peers(ctx: ClientContext) -> int:
         return len(rows)
     finally:
         conn.close()
+
+
+# ------------------------------------------------------------------ missed messages (TG-R1)
+
+def marks_of(user_id: int) -> Dict[int, int]:
+    """chat id -> the newest message id handed over (loaded from sqlite once)."""
+    marks = chat_marks.get(user_id)
+    if marks is None:
+        marks = {}
+        try:
+            conn = sqlite3.connect(config.SERVICE_DB)
+            try:
+                for chat_id, last_id in conn.execute("SELECT chat_id, last_id FROM chat_marks WHERE user_id = ?", (user_id,)):
+                    marks[int(chat_id)] = int(last_id)
+            finally:
+                conn.close()
+        except sqlite3.Error as e:
+            listener_logger.warning(f"chat marks of user {user_id} not read: {e}")
+        chat_marks[user_id] = marks
+    return marks
+
+
+def remember(user_id: int, chat_id: int, message_id: int) -> None:
+    marks = marks_of(user_id)
+    if message_id > marks.get(chat_id, 0):
+        marks[chat_id] = message_id
+        marks_dirty.add(user_id)
+
+
+def save_marks(user_id: Optional[int] = None) -> None:
+    for uid in ([user_id] if user_id is not None else list(marks_dirty)):
+        if uid not in marks_dirty or uid not in chat_marks:
+            continue
+        marks_dirty.discard(uid)
+        try:
+            conn = sqlite3.connect(config.SERVICE_DB)
+            try:
+                conn.executemany("REPLACE INTO chat_marks (user_id, chat_id, last_id) VALUES (?, ?, ?)",
+                                 [(uid, c, m) for c, m in chat_marks[uid].items()])
+                conn.commit()
+            finally:
+                conn.close()
+        except sqlite3.Error as e:
+            marks_dirty.add(uid)
+            listener_logger.warning(f"chat marks of user {uid} not stored: {e}")
+
+
+def stamp(value) -> float:
+    try:
+        return value.timestamp() if hasattr(value, "timestamp") else float(value or 0)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return 0.0
+
+
+async def catch_up(ctx: ClientContext) -> int:
+    """The messages that came while this client was not listening (TG-R1): the recent private dialogs are
+    compared with the marks; newer messages go through handle() oldest first. A chat never seen counts from
+    the start of the last check (SINCE_KEY); the very first check of a session only sets the marks, so
+    connecting never imports old history. Returns the number of messages handed over."""
+    marks = marks_of(ctx.user_id)
+    started = time.time()
+    since = marks.get(SINCE_KEY)
+    edge = (since - 120) if since else None  # a little overlap: the API skips what it already has
+    handed = 0
+    async for dialog in ctx.client.get_dialogs(limit=CATCHUP_DIALOGS):
+        if contexts.get(ctx.user_id) is not ctx:
+            return handed  # stopped or replaced meanwhile
+        chat = getattr(dialog, "chat", None)
+        top = getattr(dialog, "top_message", None)
+        if chat is None or top is None or not chat_type_is_private(chat):
+            continue
+        last = marks.get(chat.id)
+        if edge is None:
+            remember(ctx.user_id, chat.id, top.id)
+            continue
+        if last is None and stamp(top.date) < edge:
+            if not getattr(dialog, "is_pinned", False):
+                break  # the dialogs come newest first: the rest are older than the last check
+            continue
+        if last is not None and top.id <= last:
+            continue
+        news = []
+        async for message in ctx.client.get_chat_history(chat.id, limit=CATCHUP_PER_CHAT):
+            if (last is not None and message.id <= last) or (last is None and stamp(message.date) < edge):
+                break
+            news.append(message)
+        for message in reversed(news):
+            await handle(ctx.client, message, edited=False)
+            remember(ctx.user_id, chat.id, message.id)
+            handed += 1
+    marks[SINCE_KEY] = int(started)
+    marks_dirty.add(ctx.user_id)
+    save_marks(ctx.user_id)
+    if handed:
+        listener_logger.warning(f"[{ctx.name}] {handed} message(s) that came while the client was not listening were handed to the CRM")
+    return handed
+
+
+def start_catch_up(ctx: ClientContext) -> None:
+    running = catchup_tasks.get(ctx.user_id)
+    if running is not None and not running.done():
+        return
+
+    async def run() -> None:
+        try:
+            await catch_up(ctx)
+        except Exception as e:  # never stops the listener; the next check tries again
+            listener_logger.warning(f"[{ctx.name}] missed messages not checked: {error_name(e)}: {e}"[:300])
+
+    catchup_tasks[ctx.user_id] = asyncio.create_task(run())
 
 
 # ------------------------------------------------------------------ incoming messages
@@ -318,6 +450,8 @@ async def handle(client: Client, message: pyrogram.types.Message, edited: bool) 
     photo = profile_photo.PHOTO_UNCHANGED if edited else await profile_photo.fresh_photo(client, peer_of(message, ctx.me.id), photo_cache)
     payload, peer = message_payload(message, ctx.me.id, ctx.user_id, files, photo=photo, edited=edited)
     result = await deliver(payload)
+    # handed over (saved, refused or waiting in the outbox): a later catch-up starts after it
+    remember(ctx.user_id, message.chat.id, message.id)
     if result is None:
         message_logger.info(f"[{ctx.name}] message {message.id} from chat {peer['tg_id']} not taken by the API now (outbox / rejected)")
         return
@@ -549,6 +683,7 @@ async def stop_client(ctx: ClientContext) -> None:
         save_peers(ctx)
     except Exception:
         pass
+    save_marks(ctx.user_id)
     try:
         await asyncio.wait_for(ctx.client.stop(), 20)
     except Exception as e:
@@ -584,6 +719,7 @@ async def create_new_client(user_id: int, session_name: str, session_string: str
         set_state(user_id, "connected", tg_id=me.id, username=getattr(me, "username", None),
                   phone=("+" + str(me.phone_number).lstrip("+")) if getattr(me, "phone_number", None) else None)
         listener_logger.info(f"Started listener for {session_name} (user {user_id}, tg {me.id}), {restored} known chat(s) restored")
+        start_catch_up(ctx)  # what came while it was not listening
         return ctx
     except Exception as e:
         h = session_state.string_hash(session_string)
@@ -682,11 +818,18 @@ async def main_loop(message_queue: multiprocessing.Queue, send_results) -> None:
 
     db_sessions = fetch_all_sessions()
     listener_logger.info(f"Found sessions: {sorted(db_sessions)}")
+    # a session that ran before this version kept no marks: the last 15 minutes (this restart) are checked
+    for uid in db_sessions:
+        marks = marks_of(uid)
+        if not marks:
+            marks[SINCE_KEY] = int(time.time()) - 900
     await start_sessions(db_sessions)
 
     last_poll = 0.0
     last_health = time.time()
     last_peers = time.time()
+    last_marks = time.time()
+    last_catchup = time.time()
     background: Dict[str, Optional[asyncio.Task]] = {"health": None, "poll": None}
 
     async def poll() -> None:
@@ -733,6 +876,14 @@ async def main_loop(message_queue: multiprocessing.Queue, send_results) -> None:
             last_peers = now
             for ctx in list(contexts.values()):
                 save_peers(ctx)
+        if now - last_marks >= MARKS_SAVE_SEC:
+            last_marks = now
+            save_marks()
+        if CATCHUP_SEC > 0 and now - last_catchup >= CATCHUP_SEC:
+            # a network drop inside Pyrogram loses updates too: the recent dialogs are checked again
+            last_catchup = now
+            for ctx in list(contexts.values()):
+                start_catch_up(ctx)
 
         await asyncio.sleep(0.2)
 

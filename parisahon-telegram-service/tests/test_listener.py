@@ -77,5 +77,82 @@ class Peers(unittest.TestCase):
         self.assertEqual(asyncio.run(listener.restore_peers(NS(storage=FakeStorage()), 6)), 0)
 
 
+class FakeClient:
+    """get_dialogs / get_chat_history over a list of messages {chat id: [ids oldest first]} with dates."""
+
+    def __init__(self, chats, dates=None):
+        self.chats = chats
+        self.dates = dates or {}
+
+    def msg(self, chat_id, mid):
+        import datetime
+        ts = self.dates.get(mid, 2_000_000_000)
+        return NS(id=mid, chat=NS(id=chat_id, type=NS(name="PRIVATE"), title=None), date=datetime.datetime.fromtimestamp(ts))
+
+    async def get_dialogs(self, limit=100):
+        order = sorted(self.chats, key=lambda c: -self.chats[c][-1])
+        for chat_id in order[:limit]:
+            top = self.msg(chat_id, self.chats[chat_id][-1])
+            yield NS(chat=top.chat, top_message=top, is_pinned=False)
+
+    async def get_chat_history(self, chat_id, limit=100):
+        for mid in list(reversed(self.chats[chat_id]))[:limit]:
+            yield self.msg(chat_id, mid)
+
+
+class CatchUp(unittest.TestCase):
+    """TG-R1: what came while the client was not listening goes to the CRM after the start."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.saved = (listener.config.SERVICE_DB, listener.handle, listener.chat_type_is_private)
+        listener.config.SERVICE_DB = os.path.join(self.tmp.name, "svc.db")
+        listener.init_db()
+        listener.chat_marks.clear()
+        listener.marks_dirty.clear()
+        self.handled = []
+
+        async def fake_handle(client, message, edited):
+            self.handled.append((message.chat.id, message.id))
+            listener.remember(5, message.chat.id, message.id)
+
+        listener.handle = fake_handle
+        listener.chat_type_is_private = lambda chat: True
+
+    def tearDown(self):
+        listener.config.SERVICE_DB, listener.handle, listener.chat_type_is_private = self.saved
+        listener.contexts.clear()
+        listener.chat_marks.clear()
+        self.tmp.cleanup()
+
+    def run_catch_up(self, client):
+        ctx = listener.ClientContext(5, "session_5", client, NS(id=500))
+        listener.contexts[5] = ctx
+        return asyncio.run(listener.catch_up(ctx))
+
+    def test_a_new_connection_only_sets_the_marks(self):
+        self.assertEqual(self.run_catch_up(FakeClient({777: [1, 2, 3], 888: [4]})), 0)
+        self.assertEqual(self.handled, [])
+        self.assertEqual(listener.marks_of(5)[777], 3)
+
+    def test_after_a_restart_the_missed_messages_go_through_handle_oldest_first(self):
+        self.run_catch_up(FakeClient({777: [1, 2, 3], 888: [4]}))
+        listener.chat_marks.clear()  # a restart: the marks come from sqlite
+        since = listener.marks_of(5)[listener.SINCE_KEY]
+        # while not listening: two messages in 777 and a brand-new client 999 wrote
+        client = FakeClient({777: [1, 2, 3, 6, 7], 888: [4], 999: [5, 8]}, dates={5: since + 10, 8: since + 20})
+        self.assertEqual(self.run_catch_up(client), 4)
+        self.assertEqual(sorted(self.handled), [(777, 6), (777, 7), (999, 5), (999, 8)])
+        self.assertLess(self.handled.index((777, 6)), self.handled.index((777, 7)))
+        # the next check has nothing new
+        self.handled.clear()
+        self.assertEqual(self.run_catch_up(client), 0)
+
+    def test_an_old_chat_never_seen_is_not_imported(self):
+        self.run_catch_up(FakeClient({777: [1]}))
+        since = listener.marks_of(5)[listener.SINCE_KEY]
+        self.assertEqual(self.run_catch_up(FakeClient({777: [1], 555: [2]}, dates={2: since - 3600})), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

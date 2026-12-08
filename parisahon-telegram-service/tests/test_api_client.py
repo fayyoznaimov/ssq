@@ -102,15 +102,36 @@ class OutboxTest(unittest.TestCase):
         self.assertIn(2, [b["tg_message_id"] for b in FakeApi.received])
         self.assertEqual(self.api.outbox_size(), 1)
 
-    def test_a_message_failing_with_500_again_and_again_is_kept_aside(self):
+    def test_a_message_failing_with_500_again_and_again_keeps_waiting_until_the_api_is_fixed(self):
         from helpers import api_client
         FakeApi.status = 500
         self.api.deliver({"tg_message_id": 3})
-        for _ in range(api_client.MAX_FAILED_ATTEMPTS + 1):
+        for _ in range(api_client.MAX_FAILED_ATTEMPTS + 3):
             self.api.db.execute("UPDATE outbox SET next_at = 0")
             self.api.flush()
+        self.assertEqual(self.api.outbox_size(), 1)
+        self.assertEqual(self.api.stats()["rejected"], 0)
+        pause = self.api.db.execute("SELECT next_at FROM outbox").fetchone()[0] - __import__("time").time()
+        self.assertLessEqual(pause, 3600 + 5)
+        FakeApi.status = 200
+        self.api.db.execute("UPDATE outbox SET next_at = 0")
+        self.assertEqual(self.api.flush(), 1)
         self.assertEqual(self.api.outbox_size(), 0)
-        self.assertEqual(self.api.stats()["rejected"], 1)
+
+    def test_refused_messages_are_never_deleted_and_can_be_put_back(self):
+        FakeApi.status = 400
+        for i in range(5):
+            self.api.deliver({"tg_message_id": 100 + i, "agent_id": 7 if i < 3 else 8})
+        self.assertEqual(self.api.stats()["rejected"], 5)
+        FakeApi.status = 200
+        self.assertEqual(self.api.replay_rejected(user_id=8), 2)
+        self.assertEqual(self.api.replay_rejected(status=422), 0)
+        self.assertEqual(self.api.stats()["rejected"], 3)
+        self.assertEqual(self.api.flush(), 2)
+        self.assertEqual(self.api.replay_rejected(), 3)
+        self.assertEqual(self.api.flush(), 3)
+        self.assertEqual(self.api.stats(), {**self.api.stats(), "outbox": 0, "rejected": 0})
+        self.assertEqual([b["tg_message_id"] for b in FakeApi.received][-5:], [103, 104, 100, 101, 102])
 
     def test_stats_tell_how_long_messages_wait(self):
         FakeApi.status = 503

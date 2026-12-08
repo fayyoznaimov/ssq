@@ -211,8 +211,16 @@ export class MailSyncService implements OnModuleInit, OnModuleDestroy {
       }
 
       // UIDs of emails that arrived since the last synchronized date
-      const foundUids = await imap.search(searchObject, { uid: true });
-      if (!foundUids || foundUids.length === 0) {
+      const byDate = (await imap.search(searchObject, { uid: true })) || [];
+      /**
+       * MAIL-R2: a letter moved INTO this mailbox by hand (out of Spam, back from Trash, from a personal
+       * folder) keeps its old arrival date, so SINCE never finds it; but it gets a new uid, and uids only
+       * grow while UIDVALIDITY stays: everything above the highest uid stored is new as well.
+       */
+      const lastUid = latestSyncDate ? await this.getLastUid(mailbox, uidValidity) : 0;
+      const byUid = lastUid > 0 ? (await imap.search({ uid: `${lastUid + 1}:*` }, { uid: true })) || [] : [];
+      const foundUids = [...new Set([...byDate, ...byUid])];
+      if (foundUids.length === 0) {
         return { uidValidity, newUids: [] as number[] };
       }
 
@@ -731,6 +739,18 @@ export class MailSyncService implements OnModuleInit, OnModuleDestroy {
       .getOne();
 
     return latestEmail?.sent_at ?? null;
+  }
+
+  /** The highest uid stored for the mailbox under this UIDVALIDITY (0 when none). */
+  private async getLastUid(mailbox: string, uidValidity: string): Promise<number> {
+    const row = await this.emailRepository
+      .createQueryBuilder('t0')
+      .select('MAX(t0.email_id)', 'max')
+      .where('t0.from_mailbox = :mailbox', { mailbox })
+      .andWhere('t0.uidvalidity = :uidValidity', { uidValidity })
+      .withDeleted()
+      .getRawOne();
+    return Number(row?.max) || 0;
   }
 
   /**

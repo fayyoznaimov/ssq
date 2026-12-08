@@ -17,7 +17,7 @@ test('token: everything but /health needs X-WhatsApp-Service-Token', async (t) =
   const h = await harness(t)
   assert.deepEqual(await h.api('GET', '/health', undefined, null), {
     status: 200,
-    body: { ok: true, sessions: 0, connected: 0, states: {}, problems: [], inbox: 0, ffmpeg: null, outbox: 0, outbox_oldest_sec: 0, rejected: 0 },
+    body: { ok: true, sessions: 0, connected: 0, states: {}, problems: [], inbox: 0, inbox_failed: 0, ffmpeg: null, outbox: 0, outbox_oldest_sec: 0, rejected: 0 },
   })
   for (const [m, u] of [['GET', '/sessions'], ['GET', '/sessions/1'], ['POST', '/sessions/1/start'], ['DELETE', '/sessions/1'], ['POST', '/send'], ['GET', '/nope']]) {
     assert.equal((await h.api(m, u, undefined, null)).status, 401, `${m} ${u} without token`)
@@ -173,11 +173,14 @@ test('POST /send: files then text, ids remembered so the echo is not posted to t
   assert.equal(sock.sent[1].content.fileName, 'КП.pdf')
   assert.equal(sock.sent[1].content.mimetype, 'application/pdf')
   assert.deepEqual(r.body.message_ids, sock.sent.map((m) => m.opts.messageId))
+  // WA-01: the chat it really went to, for the contact's wa_id in the CRM (not one made up from the card's phone)
+  assert.equal(r.body.jid, '998907654321@s.whatsapp.net')
 
   // to_wa_id (a LID chat) is used directly, without the onWhatsApp check
   asked = null
   const r2 = await h.api('POST', '/send', { user_id: 5, to_wa_id: '207843005431853@lid', text: 'ok' })
   assert.equal(r2.status, 200)
+  assert.equal(r2.body.jid, '207843005431853@lid')
   assert.equal(asked, null)
   assert.equal(sock.sent[3].jid, '207843005431853@lid')
 

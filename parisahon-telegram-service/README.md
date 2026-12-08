@@ -10,8 +10,14 @@ Connects the managers' own Telegram accounts (Pyrogram) to the CRM.
   (`helpers/chat_filter.py`).
 - If the API is unreachable (or refuses the service itself: 401/403 after a token change) the message
   waits in the `outbox` table and is resent in order; a message the API fails on (500) is retried with its
-  own pause without holding up the others and set aside after `API_MAX_FAILED_ATTEMPTS`; one the API refuses
-  (400, 404, 410 for a manager who is no longer staff) goes to the `rejected` table at once — never dropped.
+  own pause (at most an hour) without holding up the others, for as long as it takes; one the API refuses
+  (400, 404, 410 for a manager who is no longer staff) goes to the `rejected` table at once — never deleted.
+  After an API fix: `docker exec crm2-telegram python -m helpers.api_client replay [--status 400] [--user 46]`
+  puts them back into the outbox (`... stats` shows the counts).
+- Messages that came while the listener was not listening (a deploy, a crash, a network drop) are fetched:
+  the newest message id per chat is kept in `chat_marks`; at every start and every `TELEGRAM_CATCHUP_SEC`
+  (600) the recent `TELEGRAM_CATCHUP_DIALOGS` (100) dialogs are compared with it. A new connection only sets
+  the marks (no old history is imported).
 - The HTTP API (`app.py`) wants `X-Telegram-Service-Token` = `SERVICE_HTTP_TOKEN` (default `CRM_API_TOKEN`,
   the same shared secret; the API sends `TELEGRAM_SERVICE_HTTP_TOKEN` or `TELEGRAM_SERVICE_TOKEN`) on every
   route except `GET /health`.
