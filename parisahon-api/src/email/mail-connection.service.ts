@@ -27,6 +27,12 @@ export class MailConnectionService implements OnModuleInit, OnModuleDestroy {
 
   private iMap: ImapFlow;
   private imapConnecting: Promise<void> | null = null;
+  /**
+   * The mail server refused the shared mailbox's login: no new try before this moment. Every 3 minutes
+   * with a password the server does not take kept the hosting's brute-force lock (cPHulk) on for days
+   * («Temporary authentication failure»), so the account could not be unlocked by waiting.
+   */
+  private loginRefused: { until: number; reason: string } | null = null;
 
   constructor(private loggerService: LoggerService) {}
 
@@ -72,6 +78,9 @@ export class MailConnectionService implements OnModuleInit, OnModuleDestroy {
    * one is made when the current one does not answer.
    */
   private async ensureImap(): Promise<void> {
+    if (this.loginRefused && Date.now() < this.loginRefused.until) {
+      throw new Error(this.loginRefused.reason);
+    }
     if (this.iMap?.usable) {
       try {
         await this.iMap.noop();
@@ -92,7 +101,10 @@ export class MailConnectionService implements OnModuleInit, OnModuleDestroy {
 
   private async connectImap(): Promise<void> {
     const log = (entry: any) =>
-      this.loggerService.error(`IMAP: ${entry?.msg ?? ''}`, entry?.err?.stack);
+      this.loggerService.error(
+        `IMAP: ${entry?.msg ?? ''} ${entry?.err?.responseText ?? entry?.err?.message ?? ''}`.trim(),
+        entry?.err?.stack,
+      );
 
     const client = new ImapFlow({
       host: process.env.EMAIL_HOST,
@@ -111,7 +123,24 @@ export class MailConnectionService implements OnModuleInit, OnModuleDestroy {
       this.loggerService.error('IMAP connection error', error?.stack),
     );
 
-    await client.connect();
+    try {
+      await client.connect();
+    } catch (error) {
+      const e = error as { authenticationFailed?: boolean; responseText?: string; message?: string };
+      if (e?.authenticationFailed) {
+        const minutes = Math.max(1, Number(process.env.EMAIL_LOGIN_RETRY_MINUTES) || 30);
+        const answer = e.responseText || e.message || 'login refused';
+        const reason =
+          `Почтовый сервер не пускает общий ящик CRM: «${answer}». Проверьте этот ящик и его пароль в cPanel ` +
+          `хостинга (и блокировку cPHulk); пароль в CRM задаётся в настройках сервера (EMAIL_DEFAULT_PASSWORD). ` +
+          `Следующая попытка через ${minutes} мин.`;
+        this.loginRefused = { until: Date.now() + minutes * 60_000, reason };
+        this.loggerService.error(`IMAP login refused for the shared mailbox: ${answer}; next try in ${minutes} min`, '');
+        throw new Error(reason);
+      }
+      throw error;
+    }
+    this.loginRefused = null;
     this.iMap = client;
   }
 }

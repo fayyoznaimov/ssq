@@ -153,7 +153,9 @@ export class MailSyncService implements OnModuleInit, OnModuleDestroy {
         }
       }
     } catch (error) {
-      errors.push({ mailbox: '*', message: `Почтовый сервер недоступен: ${(error as Error)?.message ?? error}` });
+      const message = (error as Error)?.message ?? String(error);
+      // a refused login already says what to do; anything else is the server being away
+      errors.push({ mailbox: '*', message: message.startsWith('Почтовый сервер') ? message : `Почтовый сервер недоступен: ${message}` });
     }
 
     // letters stored before their sender became a contact (an e-mail added to the card later) join
