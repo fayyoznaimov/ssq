@@ -15,7 +15,9 @@ import { Email } from './email.entity';
 import { EmailCc } from './email_cc.entity';
 import { EmailTo } from './email_to.entity';
 import {
+  MailAccount,
   MailConnectionService,
+  SHARED_ACCOUNT,
   selectedMailbox,
 } from './mail-connection.service';
 import { PendingAttachment, receivedAttachment, removeWritten, writeAttachments } from './mail-files';
@@ -28,15 +30,17 @@ import { AuditJournal } from '../audit/audit-journal';
 export interface MailSyncStatus {
   ok: boolean;
   running: boolean;
+  /** the mailboxes read (MAIL-R1): the shared one of the server settings, if any, and the employees' */
+  accounts: MailAccount[];
   last_run_at: Date | null;
   /** the last run in which every mailbox was copied without an error */
   last_success_at: Date | null;
-  /** mailboxes that failed in the last run */
-  errors: { mailbox: string; message: string }[];
+  /** folders that failed in the last run; `account` is the address of the mailbox, mailbox '*' = all of it */
+  errors: { account?: string; mailbox: string; message: string }[];
   /** letters that failed and are tried again on the next runs */
-  failing: { mailbox: string; uid: number; attempts: number; error: string }[];
+  failing: { account?: string; mailbox: string; uid: number; attempts: number; error: string }[];
   /** letters that failed MAX_ATTEMPTS times: saved without their content, the original stays on the server */
-  skipped: { mailbox: string; uid: number; subject: string | null; error: string; at: Date }[];
+  skipped: { account?: string; mailbox: string; uid: number; subject: string | null; error: string; at: Date }[];
 }
 
 /** A letter that failed this many runs is saved as a stub (headers only) and not fetched again. */
@@ -47,8 +51,9 @@ const MAX_HTML = 1_500_000;
 const HTML_BACKFILL_BATCH = 25;
 
 /**
- * Copies the mailboxes of the company mail server (EMAIL_SENT/SPAM/TRASH/
- * MAIN_MAILBOX) into the database: on GET /emails/sync and in the background
+ * Copies the folders (EMAIL_SENT/SPAM/TRASH/MAIN_MAILBOX) of every mailbox the CRM reads — the shared
+ * mailbox of the server settings, if one is set, and each employee mailbox connected in «Почтовые
+ * ящики» (MAIL-R1) — into the database: on GET /emails/sync and in the background
  * every EMAIL_SYNC_INTERVAL_MINUTES (3; 0 turns it off).
  *
  * One bad letter must not stop the mail: every letter is parsed and saved on its own (a failure is
@@ -60,9 +65,10 @@ const HTML_BACKFILL_BATCH = 25;
 export class MailSyncService implements OnModuleInit, OnModuleDestroy {
   private syncRunning: Promise<void> | null = null;
   private syncTimer: NodeJS.Timeout;
-  /** `mailbox|uidvalidity|uid` -> failed attempts */
-  private failures = new Map<string, { attempts: number; error: string }>();
+  /** `account|mailbox|uidvalidity|uid` -> failed attempts */
+  private failures = new Map<string, { attempts: number; error: string; address: string }>();
   private state: Omit<MailSyncStatus, 'ok' | 'running' | 'failing'> = {
+    accounts: [],
     last_run_at: null,
     last_success_at: null,
     errors: [],
@@ -116,8 +122,8 @@ export class MailSyncService implements OnModuleInit, OnModuleDestroy {
 
   status(): MailSyncStatus {
     const failing = [...this.failures.entries()].map(([key, value]) => {
-      const [mailbox, , uid] = key.split('|');
-      return { mailbox, uid: Number(uid), attempts: value.attempts, error: value.error };
+      const [, mailbox, , uid] = key.split('|');
+      return { account: value.address, mailbox, uid: Number(uid), attempts: value.attempts, error: value.error };
     });
     return {
       ...this.state,
@@ -128,34 +134,20 @@ export class MailSyncService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async doSyncAllMailboxes(): Promise<void> {
-    const errors: { mailbox: string; message: string }[] = [];
+    const errors: { account?: string; mailbox: string; message: string }[] = [];
     const started = new Date();
 
+    // MAIL-R1: every mailbox the CRM reads, one after another (one connection each); a mailbox that
+    // fails does not stop the others
+    let accounts: MailAccount[] = [];
     try {
-      const imap = await this.connection.client();
-      const existing = (await imap.list()).map((mailbox) => mailbox.path);
-      const { inbox, sent, spam, trash } = this.connection.mailboxes;
-      // INBOX last: the connection keeps the last synced mailbox selected, and a
-      // mailbox that is selected cannot be deleted or renamed by another client.
-      const used = [sent, spam, trash, inbox];
-
-      for (const mailbox of used) {
-        // Spam and trash are known by name only: a renamed mailbox breaks them, the others go on
-        if (!mailbox || !existing.includes(mailbox)) {
-          errors.push({ mailbox: mailbox ?? '?', message: `На почтовом сервере нет папки «${mailbox ?? ''}»` });
-          continue;
-        }
-        try {
-          await this.syncMailbox(mailbox);
-        } catch (error) {
-          this.loggerService.error(`Mail sync of ${mailbox} failed: ${(error as Error)?.message}`, (error as Error)?.stack);
-          errors.push({ mailbox, message: (error as Error)?.message ?? String(error) });
-        }
-      }
+      accounts = await this.connection.accounts();
     } catch (error) {
-      const message = (error as Error)?.message ?? String(error);
-      // a refused login already says what to do; anything else is the server being away
-      errors.push({ mailbox: '*', message: message.startsWith('Почтовый сервер') ? message : `Почтовый сервер недоступен: ${message}` });
+      errors.push({ mailbox: '*', message: `Список почтовых ящиков не прочитан: ${(error as Error)?.message}` });
+    }
+    this.state.accounts = accounts;
+    for (const account of accounts) {
+      errors.push(...(await this.syncAccount(account)));
     }
 
     // letters stored before their sender became a contact (an e-mail added to the card later) join
@@ -176,8 +168,47 @@ export class MailSyncService implements OnModuleInit, OnModuleDestroy {
       this.failedRuns++;
       // not awaited: Telegram being slow must not hold up the answer of GET /emails/sync
       this.alertAdmins(errors).catch((error) => this.loggerService.warn(`mail sync alert: ${(error as Error)?.message}`));
-      throw new Error(errors.map((e) => `${e.mailbox}: ${e.message}`).join('; '));
+      throw new Error(errors.map((e) => `${e.account ? `${e.account} ` : ''}${e.mailbox}: ${e.message}`).join('; '));
     }
+  }
+
+  /** The folders of one mailbox (Sent, Spam, Trash, INBOX); the errors of its folders. */
+  private async syncAccount(account: MailAccount): Promise<{ account: string; mailbox: string; message: string }[]> {
+    const errors: { account: string; mailbox: string; message: string }[] = [];
+    try {
+      const imap = await this.connection.client(account.id);
+      const existing = (await imap.list()).map((mailbox) => mailbox.path);
+      const { inbox, sent, spam, trash } = this.connection.mailboxes;
+      // INBOX last: the connection keeps the last synced mailbox selected, and a
+      // mailbox that is selected cannot be deleted or renamed by another client.
+      const used = [sent, spam, trash, inbox];
+
+      for (const mailbox of used) {
+        // Spam and trash are known by name only: a renamed mailbox breaks them, the others go on
+        if (!mailbox || !existing.includes(mailbox)) {
+          // an employee's mailbox may have no Spam (or Sent, Trash) folder until its webmail makes one:
+          // only its INBOX must be there
+          if (account.id !== SHARED_ACCOUNT && mailbox !== inbox) continue;
+          errors.push({ account: account.address, mailbox: mailbox ?? '?', message: `На почтовом сервере нет папки «${mailbox ?? ''}»` });
+          continue;
+        }
+        try {
+          await this.syncMailbox(account.id, mailbox);
+        } catch (error) {
+          this.loggerService.error(`Mail sync of ${account.address} ${mailbox} failed: ${(error as Error)?.message}`, (error as Error)?.stack);
+          errors.push({ account: account.address, mailbox, message: (error as Error)?.message ?? String(error) });
+        }
+      }
+    } catch (error) {
+      const message = (error as Error)?.message ?? String(error);
+      // a refused login already says what to do; anything else is the server being away
+      errors.push({
+        account: account.address,
+        mailbox: '*',
+        message: message.startsWith('Почтовый сервер') ? message : `Почтовый сервер недоступен: ${message}`,
+      });
+    }
+    return errors;
   }
 
   /**
@@ -191,13 +222,19 @@ export class MailSyncService implements OnModuleInit, OnModuleDestroy {
    * or the copy of a sent one into Sent does not wait for a long first sync; the
    * deal history is written outside the lock (it may open a deal, whose triggers may send mail).
    */
-  private async syncMailbox(mailbox: string): Promise<void> {
+  private async syncMailbox(account: number, mailbox: string): Promise<void> {
     const plan = await this.connection.withMailbox(mailbox, async (imap) => {
       const uidValidity = String(selectedMailbox(imap).uidValidity);
-      await this.reconcileUidValidity(imap, mailbox, uidValidity);
+      await this.reconcileUidValidity(imap, account, mailbox, uidValidity);
 
-      const latestSyncDate = await this.getLatestSyncDate(mailbox);
+      const latestSyncDate = await this.getLatestSyncDate(account, mailbox);
       const searchObject: SearchObject = { all: true };
+      // a mailbox read for the first time (an employee just connected it): its last EMAIL_FIRST_SYNC_DAYS
+      // (90; 0 = everything), not years of letters with their attachments
+      const firstDays = Number(process.env.EMAIL_FIRST_SYNC_DAYS ?? 90);
+      if (!latestSyncDate && firstDays > 0) {
+        searchObject['since'] = new Date(Date.now() - firstDays * 24 * 60 * 60 * 1000);
+      }
 
       if (latestSyncDate) {
         /**
@@ -219,19 +256,19 @@ export class MailSyncService implements OnModuleInit, OnModuleDestroy {
        * folder) keeps its old arrival date, so SINCE never finds it; but it gets a new uid, and uids only
        * grow while UIDVALIDITY stays: everything above the highest uid stored is new as well.
        */
-      const lastUid = latestSyncDate ? await this.getLastUid(mailbox, uidValidity) : 0;
+      const lastUid = latestSyncDate ? await this.getLastUid(account, mailbox, uidValidity) : 0;
       const byUid = lastUid > 0 ? (await imap.search({ uid: `${lastUid + 1}:*` }, { uid: true })) || [] : [];
       const foundUids = [...new Set([...byDate, ...byUid])];
       if (foundUids.length === 0) {
         return { uidValidity, newUids: [] as number[] };
       }
 
-      const known = await this.getSynchronizedUids(foundUids, mailbox);
+      const known = await this.getSynchronizedUids(foundUids, account, mailbox);
       const newUids = foundUids
         .filter((uid) => !known.has(uid))
         .sort((a, b) => a - b);
       return { uidValidity, newUids };
-    });
+    }, account);
 
     for (const batch of chunks(plan.newUids, syncBatchSize())) {
       const result = await this.connection.withMailbox(mailbox, async (imap) => {
@@ -239,15 +276,15 @@ export class MailSyncService implements OnModuleInit, OnModuleDestroy {
           // renumbered while we were copying: the next run matches the copies again
           return { saved: [] as Email[], error: new Error(`UIDVALIDITY of ${mailbox} changed during the sync`) };
         }
-        return this.syncBatch(imap, mailbox, plan.uidValidity, batch);
-      });
+        return this.syncBatch(imap, account, mailbox, plan.uidValidity, batch);
+      }, account);
 
       await this.addToHistory(result.saved);
       if (result.error) throw result.error;
     }
 
     try {
-      await this.backfillHtml(mailbox);
+      await this.backfillHtml(account, mailbox);
     } catch (error) {
       this.loggerService.warn(`Mail sync: HTML of older letters of ${mailbox} was not loaded: ${(error as Error)?.message}`);
     }
@@ -258,7 +295,7 @@ export class MailSyncService implements OnModuleInit, OnModuleDestroy {
    * text when theirs was empty or had the cells of a table glued together; their entries in the deal
    * history get the text too. A letter that is no longer on the server, or has no HTML, gets '' (done).
    */
-  private async backfillHtml(mailbox: string): Promise<void> {
+  private async backfillHtml(account: number, mailbox: string): Promise<void> {
     await this.connection.withMailbox(mailbox, async (imap) => {
       const validity = String(selectedMailbox(imap).uidValidity);
       const rows = await this.emailRepository
@@ -266,6 +303,7 @@ export class MailSyncService implements OnModuleInit, OnModuleDestroy {
         .select(['t0.id', 't0.email_id', 't0.body', 't0.outgoing'])
         .withDeleted()
         .where('t0.from_mailbox = :mailbox', { mailbox })
+        .andWhere('t0.mail_account = :account', { account })
         .andWhere('t0.html IS NULL')
         .andWhere('t0.email_id IS NOT NULL')
         .andWhere('t0.uidvalidity = :validity', { validity })
@@ -304,7 +342,7 @@ export class MailSyncService implements OnModuleInit, OnModuleDestroy {
       }
       const missing = rows.filter((row) => !done.has(row.id)).map((row) => row.id);
       if (missing.length) await this.emailRepository.update(missing, { html: '' });
-    });
+    }, account);
   }
 
   /**
@@ -337,6 +375,7 @@ export class MailSyncService implements OnModuleInit, OnModuleDestroy {
    */
   private async syncBatch(
     imap: ImapFlow,
+    account: number,
     mailbox: string,
     uidValidity: string,
     uids: number[],
@@ -350,15 +389,16 @@ export class MailSyncService implements OnModuleInit, OnModuleDestroy {
       );
 
       for await (const message of messages) {
-        const key = `${mailbox}|${uidValidity}|${message.uid}`;
+        const key = `${account}|${mailbox}|${uidValidity}|${message.uid}`;
         try {
           const letter = await this.toEmail(message, mailbox);
           letter.email.uidvalidity = uidValidity;
+          letter.email.mail_account = account;
           const stored = await this.store(letter.email, letter.attachments);
           if (stored) saved.push(stored);
           this.failures.delete(key);
         } catch (error) {
-          const stub = await this.onLetterFailed(key, message, mailbox, uidValidity, error as Error);
+          const stub = await this.onLetterFailed(key, message, account, mailbox, uidValidity, error as Error);
           if (stub) saved.push(stub);
         }
       }
@@ -443,7 +483,8 @@ export class MailSyncService implements OnModuleInit, OnModuleDestroy {
    *  - a letter the CRM moved itself to Spam / Trash on a server without UIDPLUS (the row waits
    *    there with no uid): the row gets this uid;
    *  - a second copy of a letter the CRM shows (delivered twice, the shared mailbox in Cc of a letter
-   *    sent from the CRM): saved hidden, so that it is not fetched again.
+   *    sent from the CRM, a client writing to two employees whose mailboxes are both read): saved
+   *    hidden, so that it is not fetched again; the letter is shown once, to everyone it was addressed to.
    * A letter that turns up in Trash or Spam was moved there in webmail: its copies in other
    * mailboxes stop being shown.
    */
@@ -454,7 +495,7 @@ export class MailSyncService implements OnModuleInit, OnModuleDestroy {
     if (email.message_id) {
       const twins = await this.emailRepository
         .createQueryBuilder('t0')
-        .select(['t0.id', 't0.email_id', 't0.from_mailbox', 't0.is_spam', 't0.deleted_at', 't0.from', 't0.subject'])
+        .select(['t0.id', 't0.email_id', 't0.from_mailbox', 't0.mail_account', 't0.is_spam', 't0.deleted_at', 't0.from', 't0.subject'])
         .withDeleted()
         .where('t0.message_id = :mid', { mid: email.message_id })
         .getMany();
@@ -462,20 +503,24 @@ export class MailSyncService implements OnModuleInit, OnModuleDestroy {
         (t) => (t.from ?? '').toLowerCase() === (email.from ?? '').toLowerCase() && (t.subject ?? '') === (email.subject ?? ''),
       );
 
-      const waiting = same.find((t) => t.from_mailbox === email.from_mailbox && !t.email_id);
+      // what happens in one mailbox (moved to Trash or out of Spam in its webmail) is that mailbox's own:
+      // a colleague's copy of the same letter stays as it is
+      const account = email.mail_account ?? SHARED_ACCOUNT;
+      const mine = same.filter((t) => (t.mail_account ?? SHARED_ACCOUNT) === account);
+      const waiting = mine.find((t) => t.from_mailbox === email.from_mailbox && !t.email_id);
       if (waiting) {
         await this.emailRepository.update(waiting.id, { email_id: email.email_id, uidvalidity: email.uidvalidity });
         return null;
       }
 
       if (moving) {
-        const elsewhere = same.filter((t) => t.from_mailbox !== email.from_mailbox && !t.deleted_at);
+        const elsewhere = mine.filter((t) => t.from_mailbox !== email.from_mailbox && !t.deleted_at);
         if (elsewhere.length) {
           await this.emailRepository.softDelete(elsewhere.map((t) => t.id));
         }
       } else {
         // taken out of Spam in webmail: the spam copy goes
-        const spamCopies = same.filter((t) => t.is_spam && !t.deleted_at && t.from_mailbox !== email.from_mailbox);
+        const spamCopies = mine.filter((t) => t.is_spam && !t.deleted_at && t.from_mailbox !== email.from_mailbox);
         if (spamCopies.length) {
           await this.emailRepository.softDelete(spamCopies.map((t) => t.id));
         }
@@ -503,18 +548,20 @@ export class MailSyncService implements OnModuleInit, OnModuleDestroy {
   private async onLetterFailed(
     key: string,
     message: FetchMessageObject,
+    account: number,
     mailbox: string,
     uidValidity: string,
     error: Error,
   ): Promise<Email | null> {
     const reason = (error?.message ?? String(error)).slice(0, 300);
     const attempts = (this.failures.get(key)?.attempts ?? 0) + 1;
+    const address = this.state.accounts.find((a) => a.id === account)?.address ?? String(account);
     this.loggerService.error(
       `Mail sync: letter uid ${message.uid} of ${mailbox} failed (attempt ${attempts} of ${MAX_ATTEMPTS}): ${reason}`,
       error?.stack,
     );
     if (attempts < MAX_ATTEMPTS) {
-      this.failures.set(key, { attempts, error: reason });
+      this.failures.set(key, { attempts, error: reason, address });
       return null;
     }
 
@@ -524,13 +571,14 @@ export class MailSyncService implements OnModuleInit, OnModuleDestroy {
       stub.email_id = Number(message.uid);
       stub.uidvalidity = uidValidity;
       stub.from_mailbox = mailbox;
+      stub.mail_account = account;
       stub.from = clip(envelope?.from?.[0]?.address, 10000);
       stub.from_name = clip(envelope?.from?.[0]?.name || null, 255);
       stub.subject = clip(envelope?.subject, 10000);
       stub.message_id = messageIdOf(envelope?.messageId);
       stub.in_reply_to = messageIdOf(envelope?.inReplyTo);
       stub.sent_at = asDate(envelope?.date) ?? asDate(message.internalDate) ?? new Date();
-      stub.body = `Письмо не удалось загрузить в CRM (${noNul(reason)}). Оно лежит в папке «${mailbox}» почтового ящика на сервере: откройте его в почтовой программе.`;
+      stub.body = `Письмо не удалось загрузить в CRM (${noNul(reason)}). Оно лежит в папке «${mailbox}» почтового ящика ${address} на сервере: откройте его в почтовой программе.`;
       stub.to = [];
       stub.cc = [];
       stub.files = [];
@@ -543,12 +591,12 @@ export class MailSyncService implements OnModuleInit, OnModuleDestroy {
       const saved = await this.emailRepository.save(stub);
       this.failures.delete(key);
       this.state.skipped = [
-        { mailbox, uid: Number(message.uid), subject: stub.subject, error: reason, at: new Date() },
+        { account: address, mailbox, uid: Number(message.uid), subject: stub.subject, error: reason, at: new Date() },
         ...this.state.skipped,
       ].slice(0, 20);
       return saved;
     } catch (stubError) {
-      this.failures.set(key, { attempts, error: reason });
+      this.failures.set(key, { attempts, error: reason, address });
       this.loggerService.error(`Mail sync: the stub of uid ${message.uid} of ${mailbox} was not saved either`, (stubError as Error)?.stack);
       return null;
     }
@@ -596,12 +644,12 @@ export class MailSyncService implements OnModuleInit, OnModuleDestroy {
    * The admins who linked the CRM bot hear about a mailbox that keeps failing: after two failed runs
    * in a row, then at most every EMAIL_SYNC_ALERT_HOURS (6) for the same problem; 0 turns it off.
    */
-  private async alertAdmins(errors: { mailbox: string; message: string }[]): Promise<void> {
+  private async alertAdmins(errors: { account?: string; mailbox: string; message: string }[]): Promise<void> {
     const hours = Number(process.env.EMAIL_SYNC_ALERT_HOURS ?? 6);
     const token = (process.env.CRM_BOT_TOKEN || '').trim();
     if (!(hours > 0) || !token || this.failedRuns < 2) return;
 
-    const text = errors.map((e) => `${e.mailbox}: ${e.message}`).join('\n').slice(0, 1500);
+    const text = errors.map((e) => `${e.account ? `${e.account} ` : ''}${e.mailbox}: ${e.message}`).join('\n').slice(0, 1500);
     if (this.lastAlert && this.lastAlert.text === text && Date.now() - this.lastAlert.at < hours * 3600_000) return;
     this.lastAlert = { text, at: Date.now() };
 
@@ -632,6 +680,7 @@ export class MailSyncService implements OnModuleInit, OnModuleDestroy {
    */
   private async reconcileUidValidity(
     imap: ImapFlow,
+    account: number,
     mailbox: string,
     current: string,
   ): Promise<void> {
@@ -640,6 +689,7 @@ export class MailSyncService implements OnModuleInit, OnModuleDestroy {
       .select('t0.uidvalidity', 'uidvalidity')
       .distinct(true)
       .where('t0.from_mailbox = :mailbox', { mailbox })
+      .andWhere('t0.mail_account = :account', { account })
       .andWhere('t0.uidvalidity IS NOT NULL')
       .withDeleted()
       .getRawMany<{ uidvalidity: string }>();
@@ -650,7 +700,7 @@ export class MailSyncService implements OnModuleInit, OnModuleDestroy {
         `IMAP: UIDVALIDITY of ${mailbox} changed (${known.join(', ')} -> ${current}), re-matching the local copies`,
         '',
       );
-      await this.remapMailbox(imap, mailbox, current);
+      await this.remapMailbox(imap, account, mailbox, current);
     }
 
     await this.emailRepository
@@ -658,12 +708,14 @@ export class MailSyncService implements OnModuleInit, OnModuleDestroy {
       .update(Email)
       .set({ uidvalidity: current })
       .where('from_mailbox = :mailbox', { mailbox })
+      .andWhere('mail_account = :account', { account })
       .andWhere('uidvalidity IS NULL')
       .execute();
   }
 
   private async remapMailbox(
     imap: ImapFlow,
+    account: number,
     mailbox: string,
     current: string,
   ): Promise<void> {
@@ -702,6 +754,7 @@ export class MailSyncService implements OnModuleInit, OnModuleDestroy {
         't0.sent_at',
       ])
       .where('t0.from_mailbox = :mailbox', { mailbox })
+      .andWhere('t0.mail_account = :account', { account })
       .andWhere('(t0.uidvalidity IS NULL OR t0.uidvalidity != :current)', {
         current,
       })
@@ -732,11 +785,12 @@ export class MailSyncService implements OnModuleInit, OnModuleDestroy {
   }
 
   /** The newest stored date of the mailbox, soft-deleted rows included. */
-  private async getLatestSyncDate(mailbox: string): Promise<Date | null> {
+  private async getLatestSyncDate(account: number, mailbox: string): Promise<Date | null> {
     const latestEmail = await this.emailRepository
       .createQueryBuilder('t0')
       .orderBy('t0.sent_at', 'DESC')
       .where('t0.from_mailbox = :mailbox', { mailbox })
+      .andWhere('t0.mail_account = :account', { account })
       .withDeleted()
       .getOne();
 
@@ -744,11 +798,12 @@ export class MailSyncService implements OnModuleInit, OnModuleDestroy {
   }
 
   /** The highest uid stored for the mailbox under this UIDVALIDITY (0 when none). */
-  private async getLastUid(mailbox: string, uidValidity: string): Promise<number> {
+  private async getLastUid(account: number, mailbox: string, uidValidity: string): Promise<number> {
     const row = await this.emailRepository
       .createQueryBuilder('t0')
       .select('MAX(t0.email_id)', 'max')
       .where('t0.from_mailbox = :mailbox', { mailbox })
+      .andWhere('t0.mail_account = :account', { account })
       .andWhere('t0.uidvalidity = :uidValidity', { uidValidity })
       .withDeleted()
       .getRawOne();
@@ -761,6 +816,7 @@ export class MailSyncService implements OnModuleInit, OnModuleDestroy {
    */
   private async getSynchronizedUids(
     uids: number[],
+    account: number,
     mailbox: string,
   ): Promise<Set<number>> {
     const known = new Set<number>();
@@ -771,6 +827,7 @@ export class MailSyncService implements OnModuleInit, OnModuleDestroy {
         .createQueryBuilder('t0')
         .select('t0.email_id')
         .where('t0.from_mailbox = :mailbox', { mailbox })
+        .andWhere('t0.mail_account = :account', { account })
         .andWhere('t0.email_id IN (:...uids)', { uids: batch })
         .withDeleted()
         .getRawMany();

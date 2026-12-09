@@ -154,6 +154,14 @@ export class Email {
   })
   from_mailbox: string;
 
+  /**
+   * The mailbox the letter was copied from (MAIL-R1): 0 = the shared mailbox of the server settings
+   * (EMAIL_DEFAULT_USER), else the id of the employee's email_transporter. `email_id` (uid) and
+   * `from_mailbox` (folder) are unique only inside it. No foreign key: letters outlive a disconnected mailbox.
+   */
+  @Column({ type: 'integer', default: 0 })
+  mail_account: number;
+
   @DeleteDateColumn({ name: 'deleted_at', type: TIME })
   deleted_at: Date;
 }

@@ -729,6 +729,11 @@ def main():
         "manager": manager, "company_id": company_id, "events_for": events_for,
     })
 
+    mail_r1({
+        "admin_id": admin_id, "shared": shared, "agent_a": agent_a, "agent_b": agent_b, "manager": manager,
+        "client_email": client_email,
+    })
+
     # ----------------------------------------------------------------- MAIL-R2
     section("MAIL-R2: a letter moved into INBOX by hand (old arrival date, new uid) is fetched")
     inbox = env("EMAIL_MAIN_MAILBOX") or "INBOX"
@@ -911,6 +916,12 @@ def review_wave(x):
         status2, body2 = http("GET", "/emails/transporters?all=true", token=agent_b["token"])
         check("the admin sees every employee's mailbox with its owner; agent B only their own (none)",
               status == 200 and len(mine) == 1 and status2 == 200 and body2 == [], (status, mine, status2, body2))
+        tid = mine[0]["id"] if mine else 0
+        status, body = http("GET", "/emails/transporters/%d/check" % tid, token=agent_a["token"])
+        status2, _ = http("GET", "/emails/transporters/%d/check" % tid, token=agent_b["token"])
+        check("the mailbox page checks the saved mailbox: connected for its owner, 403 for a colleague",
+              status == 200 and isinstance(body, dict) and body.get("ok") is True and body.get("checked_at")
+              and status2 == 403, "%s %s %s" % (status, body, status2))
     else:
         print("SKIP  own mailbox -> 201: the stand's mail server does not know agent A's mailbox", flush=True)
 
@@ -1035,6 +1046,114 @@ def review_wave(x):
           out.get("moved") and count("SELECT count(*) FROM email WHERE subject = %s AND deleted_at IS NULL" % q(s_in1)) == 0
           and count("SELECT count(*) FROM email WHERE subject = %s" % q(s_in1)) == 2 and events_for(deal_client, s_in1) == 1,
           (out, sql("SELECT id, from_mailbox, deleted_at IS NOT NULL FROM email WHERE subject = %s" % q(s_in1)), events_for(deal_client, s_in1)))
+
+
+def personal(address, body):
+    """A node script on the stand's mail server as the mailbox `address` (the stand's mail server makes a
+    mailbox on the first letter to an address, its password is the address); `p` is its connection."""
+    return node("""
+const pAuth = { user: %s, pass: %s };
+const p = new ImapFlow({ host, port: Number(process.env.EMAIL_IMAP_PORT || 993), secure: true, auth: pAuth, logger: false, tls });
+await p.connect();
+async function pFlags(folder, messageId) {
+  const lock = await p.getMailboxLock(folder);
+  try {
+    const uids = (await p.search({ header: { 'message-id': messageId } }, { uid: true })) || [];
+    const found = [];
+    for (const uid of uids) found.push([...((await p.fetchOne(String(uid), { flags: true }, { uid: true })).flags || [])]);
+    return found;
+  } finally { lock.release(); }
+}
+""" % (json.dumps(address), json.dumps(address)) + body + "\nawait p.logout().catch(() => {});\n")
+
+
+def mail_r1(x):
+    """MAIL-R1 (2026-12-09): the CRM reads every employee's connected mailbox, not only a shared one."""
+    shared, agent_a, agent_b, manager, client_email = x["shared"], x["agent_a"], x["agent_b"], x["manager"], x["client_email"]
+    section("MAIL-R1: an employee's connected mailbox is read: their letters reach the CRM without the shared mailbox")
+    a = agent_a["email"]
+    s_own, s_bcc, s_both = P + "-r1-own", P + "-r1-bcc", P + "-r1-both"
+    mid = {k: "<%s-%s@%s>" % (k, RUN, DOMAIN) for k in ("own", "bcc", "both")}
+    # letters straight into A's mailbox (not the shared one): one to A, one where A is only in the envelope (Bcc),
+    # one to A and to the shared mailbox (two copies of one letter)
+    out = node("""
+await t.sendMail({ envelope: { from: %(client)s, to: [%(a)s] }, from: %(client)s, to: %(a)s, subject: %(s_own)s, text: 'own', messageId: %(m_own)s });
+await t.sendMail({ envelope: { from: %(client)s, to: [%(a)s] }, from: %(client)s, to: 'list-%(run)s@example.test', subject: %(s_bcc)s, text: 'bcc', messageId: %(m_bcc)s });
+await t.sendMail({ envelope: { from: %(client)s, to: [%(a)s, auth.user] }, from: %(client)s, to: [%(a)s, auth.user].join(', '), subject: %(s_both)s, text: 'both', messageId: %(m_both)s });
+out.login = await acceptsLogin(%(a)s, %(a)s);
+""" % {"client": json.dumps(client_email), "a": json.dumps(a), "s_own": json.dumps(s_own), "s_bcc": json.dumps(s_bcc),
+       "s_both": json.dumps(s_both), "m_own": json.dumps(mid["own"]), "m_bcc": json.dumps(mid["bcc"]),
+       "m_both": json.dumps(mid["both"]), "run": RUN})
+    check("fixture: the stand's mail server has a mailbox of agent A now", out.get("login") is True, out)
+    if not out.get("login"):
+        return
+    personal(a, "for (const f of [F.sent, F.trash]) { if (!(await p.list()).some((m) => m.path === f)) await p.mailboxCreate(f); } out.ok = true;")
+
+    status, body = http("POST", "/emails/transporters", {"email": a, "password": a}, token=agent_a["token"])
+    tid = body.get("id") if isinstance(body, dict) else None
+    check("agent A connects their mailbox -> 201, checked", status in (200, 201) and tid, "%s %s" % (status, message_of((status, body))))
+    if not tid:
+        return
+
+    status, body = sync()
+    accounts = [acc.get("address") for acc in ((body or {}).get("sync") or {}).get("accounts", [])] if isinstance(body, dict) else []
+    row = lambda subject: sql("SELECT id, mail_account, from_mailbox, (deleted_at IS NOT NULL) FROM email WHERE subject = %s ORDER BY id" % q(subject))
+    own, bcc, both = row(s_own), row(s_bcc), row(s_both)
+    check("the sync reads the shared mailbox and A's mailbox (sync.accounts)", status == 200 and shared in accounts and a in accounts, (status, accounts))
+    check("A's letter is copied from A's mailbox (mail_account = the mailbox, INBOX)",
+          len(own) == 1 and own[0][1] == str(tid) and own[0][2] == (env("EMAIL_MAIN_MAILBOX") or "INBOX") and own[0][3] == "f", own)
+    check("a letter in both mailboxes is stored twice, shown once (the second copy hidden)",
+          len(both) == 2 and sorted(r[3] for r in both) == ["f", "t"] and {r[1] for r in both} == {"0", str(tid)}, both)
+    status, _ = sync()
+    check("a further sync copies nothing again", status == 200 and len(row(s_own)) == 1 and len(row(s_bcc)) == 1 and len(row(s_both)) == 2)
+
+    def listed(token):
+        status, body = http("GET", "/emails?limit=200&sort[id]=-1&subject=" + P + "-r1-", token=token)
+        return status, {e.get("subject") for e in (body or {}).get("data", [])} if isinstance(body, dict) else set()
+    st_a, seen_a = listed(agent_a["token"])
+    st_b, seen_b = listed(agent_b["token"])
+    st_m, seen_m = listed(manager["token"])
+    check("agent A sees the letters of their mailbox, the Bcc one too", st_a == 200 and {s_own, s_bcc, s_both} <= seen_a, (st_a, seen_a))
+    check("agent B sees none of them", st_b == 200 and not ({s_own, s_bcc, s_both} & seen_b), (st_b, seen_b))
+    check("the manager sees them all", st_m == 200 and {s_own, s_bcc, s_both} <= seen_m, (st_m, seen_m))
+    status, body = http("GET", "/emails?limit=200&email_to=" + urllib.parse.quote(a) + "&subject=" + P + "-r1-", token=manager["token"])
+    picked = {e.get("subject") for e in (body or {}).get("data", [])} if isinstance(body, dict) else set()
+    check("«Почты агентов»: the manager picks A's address and gets A's letters", status == 200 and {s_own, s_both} <= picked, (status, picked))
+    status, _ = http("GET", "/emails/%s" % bcc[0][0], token=agent_b["token"])
+    check("agent B opens A's Bcc letter -> 403", status == 403, status)
+
+    # \Seen in an employee's own mailbox: only when the owner reads the letter
+    status_m, _ = http("GET", "/emails/%s" % own[0][0], token=manager["token"])
+    flags_m = personal(a, "out.f = await pFlags(F.inbox, %s);" % json.dumps(mid["own"])).get("f")
+    status_a, _ = http("GET", "/emails/%s" % own[0][0], token=agent_a["token"])
+    flags_a = personal(a, "out.f = await pFlags(F.inbox, %s);" % json.dumps(mid["own"])).get("f")
+    check("the manager opening A's letter leaves it unread in A's mailbox; A opening it marks it read there",
+          status_m == 200 and status_a == 200 and flags_m and "\\Seen" not in flags_m[0] and flags_a and "\\Seen" in flags_a[0],
+          (status_m, flags_m, status_a, flags_a))
+
+    # sent from the CRM through A's mailbox: the copy goes into A's Sent, the sync does not copy it again
+    s_sent = P + "-r1-sent"
+    status, body = http("POST", "/emails", {"subject": s_sent, "body": "<p>from A's mailbox</p>", "to": [client_email],
+                                            "transporter_id": str(tid)}, token=agent_a["token"])
+    sent_row = row(s_sent)
+    in_sent = personal(a, "const lock = await p.getMailboxLock(F.sent); try { out.n = ((await p.search({ subject: %s }, { uid: true })) || []).length; } finally { lock.release(); }" % json.dumps(s_sent)).get("n")
+    check("a letter sent through A's mailbox lies in A's Sent, stored with A's mailbox",
+          status in (200, 201) and len(sent_row) == 1 and sent_row[0][1] == str(tid) and sent_row[0][2] == (env("EMAIL_SENT_MAILBOX") or "INBOX.Sent") and in_sent == 1,
+          (status, message_of((status, body)), sent_row, in_sent))
+    status, _ = sync()
+    check("the sync does not copy that sent letter again", status == 200 and len(row(s_sent)) == 1, row(s_sent))
+
+    status, body = http("GET", "/emails/transporters/%s/check" % tid, token=agent_a["token"])
+    check("the mailbox page: A's mailbox is connected (sending and reading)", status == 200 and isinstance(body, dict) and body.get("ok") is True, (status, body))
+    status, body = http("GET", "/emails/sync-status")
+    errors = [e for e in (body or {}).get("errors", []) if e.get("account") == a] if isinstance(body, dict) else ["?"]
+    check("the sync status has no error for A's mailbox", status == 200 and not errors, (status, errors))
+
+    status, _ = http("DELETE", "/emails/transporters/%s" % tid, token=agent_a["token"])
+    status2, body2 = sync()
+    accounts = [acc.get("address") for acc in ((body2 or {}).get("sync") or {}).get("accounts", [])] if isinstance(body2, dict) else []
+    check("A disconnects the mailbox: it is no longer read, its letters stay", status in (200, 204) and status2 == 200
+          and a not in accounts and len(row(s_own)) == 1, (status, status2, accounts))
 
 
 def wave_1b(x):

@@ -381,7 +381,7 @@
             <Icon :name="syncStatus.ok ? 'ph:check-circle' : 'ph:warning'" class="size-4" />
             <span v-if="syncStatus.last_success_at">Почта загружена: {{ formatter.format(new Date(syncStatus.last_success_at)) }}.</span>
             <span v-else>Почта ещё не загружалась без ошибок.</span>
-            <span v-for="error of syncStatus.errors" :key="error.mailbox">{{ error.mailbox === '*' ? '' : `Папка ${error.mailbox}: ` }}{{ error.message.replace(/\.$/, '') }}.</span>
+            <span v-for="error of syncStatus.errors" :key="`${error.account}|${error.mailbox}`">{{ error.mailbox === '*' ? '' : `${error.account ? `${error.account}, п` : 'П'}апка ${error.mailbox}: ` }}{{ error.message.replace(/\.$/, '') }}.</span>
             <span v-if="syncStatus.failing.length">Не загружаются писем: {{ syncStatus.failing.length }} (попробуем ещё раз).</span>
             <span v-if="syncStatus.skipped.length">Писем загружено без содержимого: {{ syncStatus.skipped.length }} — их можно прочитать в почтовой программе.</span>
         </div>

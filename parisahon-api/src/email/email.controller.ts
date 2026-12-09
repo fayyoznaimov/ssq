@@ -132,6 +132,15 @@ export class EmailController {
     return instanceToPlain(this.emailService.fetchTransporterById(id, request));
   }
 
+  /** Logs in with the saved password now: is the mailbox connected (the mailbox page shows it). */
+  @Get('transporters/:id/check')
+  async checkTransporter(
+    @Req() request: Request,
+    @Param('id', ParseIntPipe) id: number,
+  ): Promise<Record<string, any>> {
+    return this.emailService.checkTransporter(id, request);
+  }
+
   @Get('templates/:id')
   async fetchTemplatesById(
     @Req() request: Request,

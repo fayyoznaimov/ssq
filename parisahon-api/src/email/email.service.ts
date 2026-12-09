@@ -200,6 +200,10 @@ export class EmailService {
     return this.transporters.updateTransporter(id, data, request);
   }
 
+  checkTransporter(id: number, request: Request) {
+    return this.transporters.checkTransporter(id, request);
+  }
+
   deleteTransporter(id: number, request: Request) {
     return this.transporters.deleteTransporter(id, request);
   }

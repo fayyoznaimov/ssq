@@ -59,9 +59,12 @@ export type MailClient = {
 export type MailSyncStatus = {
     ok: boolean;
     running: boolean;
+    // the mailboxes read: the shared one of the server settings (id 0), if any, and the employees' (MAIL-R1)
+    accounts?: { id: number; address: string }[];
     last_run_at: string | null;
     last_success_at: string | null;
-    errors: { mailbox: string; message: string }[];
+    // account: the address of the mailbox; mailbox '*' = the whole mailbox
+    errors: { account?: string; mailbox: string; message: string }[];
     failing: { mailbox: string; uid: number; attempts: number; error: string }[];
     skipped: { mailbox: string; uid: number; subject: string | null; error: string; at: string }[];
 }

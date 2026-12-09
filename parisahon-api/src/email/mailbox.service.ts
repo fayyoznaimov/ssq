@@ -4,6 +4,7 @@ import {
   Injectable,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
+import { ImapFlow } from 'imapflow';
 import { DataSource, Repository } from 'typeorm';
 import { Access } from '../auth/access';
 import { AuthGuard, AuthUser } from '../auth/auth.guard';
@@ -16,7 +17,7 @@ import { SearchEmailDto } from './dto/search.email.dto';
 import { Email } from './email.entity';
 import { EmailTo } from './email_to.entity';
 import { EmailTransporter } from './email.transporter.entity';
-import { MailConnectionService } from './mail-connection.service';
+import { MailConnectionService, SHARED_ACCOUNT } from './mail-connection.service';
 import { addressesIn } from './mail-text';
 
 /** A deal whose history a letter is in, as the mail list shows it. */
@@ -82,10 +83,12 @@ export class MailboxService {
     // An agent sees only the emails of their own mailboxes; admin and manager see all.
     if (user && user.role == RoleEnum.AGENT) {
       const own = await this.ownAddresses(user);
+      const accounts = await this.ownAccounts(user);
       qb.leftJoin('t0.to', 't4')
         .leftJoin('t0.cc', 't5')
         .andWhere(
           `(t0.sent_by_id = :user_id OR LOWER(t0.from) IN (:...own) OR t4.value ~* :own_re OR t5.value ~* :own_re
+            OR t0.mail_account IN (:...own_accounts)
             OR t0.in_reply_to IN (SELECT o.message_id FROM email o WHERE o.sent_by_id = :user_id AND o.message_id IS NOT NULL)
             OR EXISTS (${IN_DEALS} AND dh.agent_id = :user_id))`,
           {
@@ -93,17 +96,22 @@ export class MailboxService {
             // IN () is a syntax error; the pattern never matches an empty list
             own: own.length ? own : [''],
             own_re: addressPattern(own),
+            // a letter of their own mailbox (Bcc, a list): 0 is the shared mailbox and never anybody's own
+            own_accounts: accounts.length ? accounts : [-1],
           },
         );
     }
 
-    // a manager's mailbox: the letters with the address among To (one row per address now; older
-    // rows with several addresses are matched inside the header)
+    // a manager's look into an employee's mailbox («Почты агентов»): the letters to the address (one
+    // row per address now; older rows with several addresses are matched inside the header), and since
+    // the employees' mailboxes are read (MAIL-R1) also those sent from it
     if (user && AuthGuard.MANAGER_LEVEL.includes(user.role) && query.email_to) {
       const address = addressesIn([query.email_to])[0] ?? query.email_to.trim().toLowerCase();
-      qb.andWhere('EXISTS (SELECT 1 FROM email_to t6 WHERE t6.email_id = t0.id AND t6.value ~* :email_to_re)', {
-        email_to_re: addressPattern([address]),
-      });
+      qb.andWhere(
+        `(EXISTS (SELECT 1 FROM email_to t6 WHERE t6.email_id = t0.id AND t6.value ~* :email_to_re)
+          OR LOWER(t0.from) = :email_to_address)`,
+        { email_to_re: addressPattern([address]), email_to_address: address },
+      );
     }
 
     if (query.from) {
@@ -219,17 +227,25 @@ export class MailboxService {
     return { read };
   }
 
-  /** The user read the letter: their mark, and \Seen on the server (the flag of the shared mailbox). */
+  /**
+   * The user read the letter: their mark, and \Seen on the server — in the shared mailbox, or in an
+   * employee's mailbox only when its owner read it: a manager looking through a colleague's letters
+   * must not mark them read in the colleague's own mail program.
+   */
   private async readBy(email: Email, user: User): Promise<void> {
     await this.dataSource.query(
       `INSERT INTO email_read (email_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
       [email.id, user.id],
     );
-    if (email.email_id && email.read === false) {
+    const account = email.mail_account ?? SHARED_ACCOUNT;
+    const owner =
+      account === SHARED_ACCOUNT ||
+      !!(await this.emailTransporterRepository.findOne({ where: { id: account, created_by: { id: user.id } } }));
+    if (email.email_id && email.read === false && owner) {
       // The local copy is readable even when the mail server is not reachable,
       // so a failure to set \Seen there must not block opening the email.
       try {
-        await this.connection.withMailbox(email.from_mailbox, (imap) =>
+        await this.withLetterMailbox(email, (imap) =>
           // email_id is an IMAP UID, not a sequence number
           imap.messageFlagsAdd(`${email.email_id}`, ['\\Seen'], { uid: true }),
         );
@@ -284,7 +300,7 @@ export class MailboxService {
 
     if (email.email_id && trash && email.from_mailbox !== trash) {
       try {
-        await this.connection.withMailbox(email.from_mailbox, async (imap) => {
+        await this.withLetterMailbox(email, async (imap) => {
           const moved = await imap.messageMove(`${email.email_id}`, trash, { uid: true });
           if (!moved) {
             throw new BadRequestException('Почтовый сервер не переместил письмо в корзину');
@@ -337,7 +353,7 @@ export class MailboxService {
     const target = email.outgoing ? sent : inbox;
 
     if (email.email_id && target && email.from_mailbox !== target) {
-      await this.connection.withMailbox(email.from_mailbox, async (imap) => {
+      await this.withLetterMailbox(email, async (imap) => {
         const moved = await imap.messageMove(`${email.email_id}`, target, { uid: true });
         if (!moved) {
           throw new BadRequestException('Почтовый сервер не вернул письмо из корзины');
@@ -368,7 +384,7 @@ export class MailboxService {
     const spam = this.connection.mailboxes.spam;
 
     try {
-      await this.connection.withMailbox(email.from_mailbox, async (imap) => {
+      await this.withLetterMailbox(email, async (imap) => {
         const uid = `${email.email_id}`;
         await imap.messageFlagsAdd(uid, ['\\Junk'], { uid: true });
 
@@ -408,7 +424,7 @@ export class MailboxService {
     const inbox = this.connection.mailboxes.inbox;
 
     if (email.email_id && inbox && email.from_mailbox !== inbox) {
-      await this.connection.withMailbox(email.from_mailbox, async (imap) => {
+      await this.withLetterMailbox(email, async (imap) => {
         const uid = `${email.email_id}`;
         await imap.messageFlagsRemove(uid, ['\\Junk'], { uid: true }).catch(() => undefined);
         const moved = await imap.messageMove(uid, inbox, { uid: true });
@@ -427,8 +443,14 @@ export class MailboxService {
     await this.emailRepository.update(email.id, { is_spam: false });
   }
 
+  /** Runs `work` on the folder of the letter in the mailbox it was copied from (MAIL-R1: one of several). */
+  private withLetterMailbox<T>(email: Email, work: (imap: ImapFlow) => Promise<T>): Promise<T> {
+    return this.connection.withMailbox(email.from_mailbox, work, email.mail_account ?? SHARED_ACCOUNT);
+  }
+
   async getEmailFolders(): Promise<any> {
-    return (await this.connection.client()).list();
+    const first = (await this.connection.accounts())[0];
+    return first ? (await this.connection.client(first.id)).list() : [];
   }
 
   /**
@@ -598,6 +620,11 @@ export class MailboxService {
       return true;
     }
 
+    // copied from their own mailbox (a letter they got in Bcc or through a mailing list)
+    if ((email.mail_account ?? 0) !== 0 && (await this.ownAccounts(user)).includes(email.mail_account)) {
+      return true;
+    }
+
     const pattern = new RegExp(addressPattern(own), 'i');
     if (
       [...(email.to ?? []), ...(email.cc ?? [])].some((recipient) =>
@@ -616,6 +643,17 @@ export class MailboxService {
       [String(email.id), email.in_reply_to ?? null, user.id],
     );
     return !!(rows[0]?.reply || rows[0]?.deal);
+  }
+
+  /** The ids of the user's mailboxes the server accepted (Email.mail_account of the letters read from them). */
+  private async ownAccounts(user: User): Promise<number[]> {
+    const rows = await this.emailTransporterRepository
+      .createQueryBuilder('t0')
+      .select('t0.id', 'id')
+      .where('t0.user_id = :user_id', { user_id: user.id })
+      .andWhere('t0.verified_at IS NOT NULL')
+      .getRawMany<{ id: number }>();
+    return rows.map((row) => Number(row.id));
   }
 
   /** Lower-cased addresses of the user: their own and their checked sender accounts. */

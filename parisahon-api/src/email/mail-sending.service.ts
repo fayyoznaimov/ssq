@@ -21,6 +21,7 @@ import { EmailCc } from './email_cc.entity';
 import { EmailTo } from './email_to.entity';
 import {
   MailConnectionService,
+  SHARED_ACCOUNT,
   selectedMailbox,
 } from './mail-connection.service';
 import { MailDealsService } from './mail-deals.service';
@@ -50,8 +51,11 @@ export interface SendEmailOptions {
  *  - A reply has In-Reply-To / References, so the client's mail program keeps the thread, and the
  *    letter answered is quoted under the text and the signature.
  *  - The signature is added here, after the text: in the editor it lost its table, colours and logo.
- *  - From a personal mailbox, replies go to it and to the shared mailbox (Reply-To): the CRM reads
- *    only the shared one (EMAIL_REPLY_TO_SHARED=0 turns this off).
+ *  - From a personal mailbox the reply comes back to it, and the CRM reads it (MAIL-R1); the copy
+ *    goes into that mailbox's Sent. EMAIL_REPLY_TO_SHARED=1 adds the shared mailbox to Reply-To (it
+ *    used to be on: only the shared mailbox was read).
+ *  - Without a shared mailbox (EMAIL_DEFAULT_USER empty) a letter goes from the user's own connected
+ *    mailbox.
  *  - Attachments together at most EMAIL_MAX_ATTACHMENTS_MB (20); errors of the mail server are told
  *    in words (password, size, address, no answer) instead of "Internal server error".
  *  - The files are written after the server took the letter: a letter that was not sent leaves none.
@@ -81,19 +85,24 @@ export class MailSendingService {
     files: Array<Express.Multer.File> = [],
     options: SendEmailOptions = { signature: true },
   ): Promise<Email> {
-    const shared = process.env.EMAIL_DEFAULT_USER;
+    const shared = this.connection.sharedAddress();
     let transporter = this.defaultTransporter;
     let from = shared;
+    // the mailbox whose Sent gets the copy (Email.mail_account)
+    let mailAccount = SHARED_ACCOUNT;
 
-    if (data.transporter_id) {
-      const account = await this.transporters.fetchOwn(
-        +data.transporter_id,
-        originatedBy?.id,
-      );
-      from = account.email;
-      transporter = smtp(
-        account.email,
-        this.transporters.decryptPassword(account.password),
+    let own = data.transporter_id
+      ? await this.transporters.fetchOwn(+data.transporter_id, originatedBy?.id)
+      : null;
+    // no shared mailbox: the letter goes from the user's own checked mailbox
+    if (!own && !shared && originatedBy?.id) own = await this.transporters.firstVerified(originatedBy.id);
+    if (own) {
+      from = own.email;
+      transporter = smtp(own.email, this.transporters.decryptPassword(own.password));
+      mailAccount = shared && own.email.trim().toLowerCase() === shared.toLowerCase() ? SHARED_ACCOUNT : own.id;
+    } else if (!shared) {
+      throw new BadRequestException(
+        'Не с какого ящика отправить письмо: подключите свой почтовый ящик в «Настройки → Почтовые ящики».',
       );
     }
 
@@ -118,7 +127,7 @@ export class MailSendingService {
       ? [...messageIdsIn(repliedTo.reference_ids), ...messageIdsIn(repliedTo.message_id)].slice(-30)
       : [];
     const name = senderName(originatedBy);
-    const personal = !!data.transporter_id && String(from).toLowerCase() !== String(shared ?? '').toLowerCase();
+    const personal = mailAccount !== SHARED_ACCOUNT;
 
     const mailOptions: Mail.Options = {
       from: { name, address: from },
@@ -131,7 +140,7 @@ export class MailSendingService {
       // one Message-ID for the letter sent and its copy in Sent: a reply finds its thread by it
       messageId: `<${randomUUID()}@${domainFor(from)}>`,
       ...(repliedTo?.message_id ? { inReplyTo: repliedTo.message_id, references } : {}),
-      ...(personal && shared && process.env.EMAIL_REPLY_TO_SHARED !== '0' ? { replyTo: [from, shared] } : {}),
+      ...(personal && shared && process.env.EMAIL_REPLY_TO_SHARED === '1' ? { replyTo: [from, shared] } : {}),
       ...(options.headers ? { headers: options.headers } : {}),
     };
 
@@ -190,7 +199,7 @@ export class MailSendingService {
     }
 
     try {
-      await this.copyToSent(raw, email);
+      await this.copyToSent(raw, email, mailAccount);
     } catch (error) {
       this.loggerService.error(
         'Email was sent, but could not be copied to the Sent mailbox',
@@ -207,8 +216,12 @@ export class MailSendingService {
    * Appends the sent message to the Sent mailbox and records where it lies
    * (uid, mailbox, UIDVALIDITY), so that sync knows the copy.
    */
-  private async copyToSent(raw: Buffer, email: Email): Promise<void> {
+  private async copyToSent(raw: Buffer, email: Email, account: number): Promise<void> {
     const sent = this.connection.mailboxes.sent;
+    email.mail_account = account;
+    // an employee's mailbox gets its Sent folder when its webmail has not made one yet
+    const client = await this.connection.client(account);
+    if (!(await client.list()).some((folder) => folder.path === sent)) await client.mailboxCreate(sent);
 
     await this.connection.withMailbox(sent, async (imap) => {
       const result = await imap.append(sent, raw, ['Seen']);
@@ -221,7 +234,7 @@ export class MailSendingService {
       email.uidvalidity = String(
         result.uidValidity ?? selectedMailbox(imap).uidValidity,
       );
-    });
+    }, account);
   }
 
   /** The sender's signature (their own, else the company one with their name), cleaned; '' when none. */
