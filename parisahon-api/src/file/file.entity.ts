@@ -40,6 +40,13 @@ export class File {
   @Column({ type: 'varchar', length: 255, nullable: true })
   extension: string;
 
+  /**
+   * An attachment of a received letter still on the mail server (MAIL-F2): «<index>:<md5>» of the
+   * attachment in the letter. Its content is fetched when the file is first opened, then NULL.
+   */
+  @Column({ type: 'varchar', length: 80, nullable: true })
+  mail_part: string | null;
+
   @ManyToMany(() => Deal, (deal) => deal.files)
   @JoinTable({ name: 'deal_file' })
   deals: Deal[];

@@ -734,6 +734,8 @@ def main():
         "client_email": client_email,
     })
 
+    mail_files({"shared": shared, "company_id": company_id})
+
     # ----------------------------------------------------------------- MAIL-R2
     section("MAIL-R2: a letter moved into INBOX by hand (old arrival date, new uid) is fetched")
     inbox = env("EMAIL_MAIN_MAILBOX") or "INBOX"
@@ -1154,6 +1156,102 @@ out.login = await acceptsLogin(%(a)s, %(a)s);
     accounts = [acc.get("address") for acc in ((body2 or {}).get("sync") or {}).get("accounts", [])] if isinstance(body2, dict) else []
     check("A disconnects the mailbox: it is no longer read, its letters stay", status in (200, 204) and status2 == 200
           and a not in accounts and len(row(s_own)) == 1, (status, status2, accounts))
+
+
+def mail_files(x):
+    """MAIL-F1 (2026-12-09): the pictures of a signature are no files, «Файлы» lists the attachments of
+    client letters only, spam keeps no files; «Привязать» offers contacts and companies."""
+    shared, company_id = x["shared"], x["company_id"]
+    section("MAIL-F1: signature pictures and unsorted letters do not fill «Файлы»")
+    s_sig, s_spam = P + "-f1-signature", P + "-f1-spam"
+    sender = "auditml-f1-%s@%s" % (RUN, DOMAIN)
+    names = {k: "%s-f1-%s-%s" % (P, k, n) for k, n in (("logo", "logo.png"), ("icon", "picture.png"), ("photo", "photo.png"), ("doc", "brochure.pdf"), ("spam", "offer.pdf"))}
+    node("""
+await ensureFolders();
+await smtp({ from: %(sender)s, to: %(shared)s, subject: %(s_sig)s, text: 'see brochure',
+  html: '<p>see brochure</p><img src="cid:logo1">',
+  attachments: [
+    { filename: %(logo)s, content: Buffer.alloc(2048, 1), contentType: 'image/png', cid: 'logo1' },
+    { filename: %(icon)s, content: Buffer.alloc(3000, 3), contentType: 'image/png', contentDisposition: 'inline' },
+    { filename: %(photo)s, content: Buffer.alloc(120 * 1024, 2), contentType: 'image/png', contentDisposition: 'inline' },
+    { filename: %(doc)s, content: Buffer.from('AUDITML brochure'), contentType: 'application/pdf' },
+  ] });
+step = 'append spam';
+const spamLetter = ['From: ' + %(sender)s, 'To: ' + %(shared)s, 'Subject: ' + %(s_spam)s, 'Date: ' + new Date().toUTCString(),
+  'Message-ID: <auditml-f1-spam-%(run)s@example.test>', 'MIME-Version: 1.0', 'Content-Type: multipart/mixed; boundary="b1"', '',
+  '--b1', 'Content-Type: text/plain; charset=utf-8', '', 'buy now', '--b1',
+  'Content-Type: application/pdf; name="' + %(spam)s + '"', 'Content-Disposition: attachment; filename="' + %(spam)s + '"',
+  'Content-Transfer-Encoding: base64', '', Buffer.from('AUDITML spam').toString('base64'), '--b1--', ''].join('\\r\\n');
+await c.append(F.spam, spamLetter, []);
+out.ok = true;
+""" % {"sender": json.dumps(sender), "shared": json.dumps(shared), "s_sig": json.dumps(s_sig), "s_spam": json.dumps(s_spam),
+       "logo": json.dumps(names["logo"]), "icon": json.dumps(names["icon"]), "photo": json.dumps(names["photo"]), "doc": json.dumps(names["doc"]),
+       "spam": json.dumps(names["spam"]), "run": RUN})
+    sync()
+    letter = email_row(s_sig)
+    stored = {r[0] for r in sql("SELECT f.name FROM file f JOIN email e ON e.id = f.email_id WHERE e.subject = %s" % q(s_sig))}
+    check("the small pictures of a signature (a logo in the HTML, an inline «picture.png») are no files; a big inline photo and the document are",
+          letter and names["logo"] not in stored and names["icon"] not in stored and names["photo"] in stored and names["doc"] in stored, stored)
+    check("a letter in Spam keeps no files", email_row(s_spam)
+          and count("SELECT count(*) FROM file f JOIN email e ON e.id = f.email_id WHERE e.subject = %s" % q(s_spam)) == 0,
+          (email_row(s_spam), sql("SELECT f.name FROM file f JOIN email e ON e.id = f.email_id WHERE e.subject = %s" % q(s_spam))))
+
+    def files_named(name):
+        status, body = http("GET", "/files?limit=50&name=" + urllib.parse.quote(name))
+        return status, [f.get("name") for f in (body or {}).get("data", [])] if isinstance(body, dict) else body
+    status, found = files_named(names["doc"])
+    check("«Файлы»: the attachment of a letter of an unknown sender is not listed (it stays in the letter)", status == 200 and found == [], (status, found))
+    if not letter:
+        return
+    contact = int(scalar("INSERT INTO \"user\" (username, role, company_id) VALUES (%s, 'ctr_agent', %d) RETURNING id" % (q(P + "-f1-client"), company_id)))
+    status, body = http("POST", "/emails/%s/link" % letter[0], {"contact_id": contact})
+    status2, found = files_named(names["doc"])
+    check("«Привязать» the letter to a contact -> its attachment is listed in «Файлы»",
+          status in (200, 201) and status2 == 200 and found == [names["doc"]], (status, message_of((status, body)), status2, found))
+
+    section("MAIL-F2: attachments stay on the mail server until they are opened")
+    def file_row(name):
+        status, body = http("GET", "/files?limit=50&name=" + urllib.parse.quote(name))
+        rows = (body or {}).get("data", []) if isinstance(body, dict) else []
+        return rows[0] if rows else {}
+    def raw_get(url, headers=None):
+        request = urllib.request.Request(url, headers=headers or {})
+        try:
+            with urllib.request.urlopen(request, timeout=120) as response:
+                return response.status, response.read()
+        except urllib.error.HTTPError as error:
+            return error.code, error.read()
+    doc, photo = file_row(names["doc"]), file_row(names["photo"])
+    plain = lambda row: os.path.basename(str(row.get("path") or "").split("?")[0])
+    part = lambda row: scalar("SELECT coalesce(mail_part, '-') FROM file WHERE path = %s" % q(plain(row)))
+    check("after the sync the attachments are listed (name, size) but not copied: mail_part is set",
+          doc and photo and part(doc) != "-" and part(photo) != "-" and int(doc.get("size") or 0) == len(b"AUDITML brochure"),
+          (doc, photo and part(photo)))
+    status, data = raw_get(BASE + "/uploads/" + str(doc.get("signed") or doc.get("path") or ""))
+    check("opening the file -> 200, the bytes of the attachment (fetched from the letter on the mail server), then kept on disk",
+          status == 200 and data == b"AUDITML brochure" and part(doc) == "-", (status, data[:40], part(doc)))
+    status, _ = raw_get(BASE + "/files/link-check", {"X-Original-URI": "/api/v1/uploads/" + str(photo.get("signed") or photo.get("path") or "")})
+    status2, data = raw_get(BASE + "/uploads/" + str(photo.get("signed") or photo.get("path") or ""))
+    check("nginx's GET /files/link-check fetches it before nginx serves it (204, then on disk)",
+          status == 204 and part(photo) == "-" and status2 == 200 and len(data) == 120 * 1024, (status, part(photo), status2, len(data)))
+    sync()
+    in_deals = lambda cond: count('SELECT count(*) FROM file f JOIN deal_file df ON df."fileId" = f.id JOIN email e ON e.id = f.email_id '
+                                  "WHERE e.subject LIKE %s AND f.mail_part IS %s" % (q(P + "%"), cond))
+    check("the attachments of letters in deals are copied to the CRM's disk by the sync", in_deals("NULL") >= 1 and in_deals("NOT NULL") == 0,
+          (in_deals("NULL"), in_deals("NOT NULL")))
+
+    section("MAIL-F1: «Привязать» offers contacts and companies")
+    status, body = http("GET", "/contacts?limit=20")
+    kinds = {r.get("type") for r in (body or {}).get("data", [])} if isinstance(body, dict) else set()
+    check("GET /contacts without a search text -> 200 (the list is shown before typing)", status == 200 and kinds, (status, kinds))
+    status, body = http("GET", "/contacts?limit=20&q=" + urllib.parse.quote(P + "-co"))
+    kinds = {r.get("type") for r in (body or {}).get("data", [])} if isinstance(body, dict) else set()
+    check("searching a company's name finds the company", status == 200 and "company" in kinds, (status, kinds))
+    single = read_file(CLIENT, os.path.join("pages", "mails", "index", "[id].vue"))
+    modal = read_file(CLIENT, os.path.join("components", "mail", "AddContactModal.vue"))
+    check("client: the link panel names contacts by `name`, has no role filter, loads the list on opening, a company opens the new contact form",
+          "label: 'name'" in single and "role: 'ctr_agent'" not in single and "findLinkTargets()" in single
+          and 'id="LinkContactModal"' in single and ':preset-company="linkCompany"' in single and "props.presetCompany" in modal)
 
 
 def wave_1b(x):

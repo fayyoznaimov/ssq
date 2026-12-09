@@ -21,6 +21,7 @@ import { MailTransporterService } from './mail-transporter.service';
 import { MailTemplateService } from './mail-template.service';
 import { MailSignService } from './mail-sign.service';
 import { MailDealsService } from './mail-deals.service';
+import { MailAttachmentsService } from './mail-attachments.service';
 
 @Module({
   imports: [
@@ -41,6 +42,7 @@ import { MailDealsService } from './mail-deals.service';
     EmailService,
     MailConnectionService,
     MailSyncService,
+    MailAttachmentsService,
     MailHistoryService,
     MailDealsService,
     MailboxService,

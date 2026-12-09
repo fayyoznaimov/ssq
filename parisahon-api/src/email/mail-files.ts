@@ -11,18 +11,22 @@ import { safeFileName } from './mail-text';
 /** Attachments of emails are kept as files in public/uploads (served at /uploads). */
 const UPLOADS = join(__dirname, '..', '..', 'public', 'uploads');
 
-/** An attachment of a received letter before it is written: the File row and its content. */
+/** An attachment of a received letter before it is written: the File row and its content (null: left on the mail server). */
 export interface PendingAttachment {
   file: File;
-  content: Buffer;
+  content: Buffer | null;
 }
 
-/** The File of an attachment of a received email; nothing is written yet (writeAttachments). */
+/**
+ * The File of an attachment of a received email; nothing is written yet (writeAttachments). With `part`
+ * («<index>:<md5>», MAIL-F2) the content stays on the mail server and is fetched when the file is opened.
+ */
 export function receivedAttachment(
   content: Buffer,
   filename: string,
   size: number,
   sender?: User,
+  part?: string,
 ): PendingAttachment {
   const name = safeFileName(filename);
   const file = new File();
@@ -33,8 +37,9 @@ export function receivedAttachment(
   file.size = size ?? content?.length ?? 0;
   file.extension = File.extensionOf(name);
   file.from = WhichFiles.FROM_EMAILS;
+  file.mail_part = part ?? null;
 
-  return { file, content };
+  return { file, content: part ? null : content };
 }
 
 /**
@@ -45,7 +50,7 @@ export async function writeAttachments(pending: PendingAttachment[]): Promise<Fi
   const written: File[] = [];
   try {
     for (const attachment of pending) {
-      await fs.writeFile(join(UPLOADS, attachment.file.path), attachment.content);
+      if (attachment.content) await fs.writeFile(join(UPLOADS, attachment.file.path), attachment.content);
       written.push(attachment.file);
     }
   } catch (error) {

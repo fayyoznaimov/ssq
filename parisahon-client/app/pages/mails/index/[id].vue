@@ -68,7 +68,8 @@
         >
             <p class="text-sm text-muted-600 dark:text-muted-300">
                 Письмо попадёт в историю выбранной сделки. Если выбрать контакт, адрес {{ counterpart || 'отправителя' }} станет его адресом:
-                прежние и следующие письма с этого адреса будут привязываться сами.
+                прежние и следующие письма с этого адреса будут привязываться сами. Если выбрать компанию, откроется
+                карточка нового контакта этой компании с адресом отправителя.
             </p>
             <div class="flex flex-col gap-2 lg:flex-row lg:items-end">
                 <BaseAutocomplete
@@ -87,12 +88,12 @@
                 <BaseAutocomplete
                     v-if="!email.outgoing"
                     v-model="selectedContact"
-                    label="Контакт"
-                    placeholder="Имя, телефон или почта"
+                    label="Контакт или компания"
+                    placeholder="Имя, компания, телефон или почта"
                     :fixed="true"
                     :items="contacts"
-                    :properties="{label: 'username', value: 'id', sublabel: (contact: any) => contact.company?.name ?? contact.email ?? ''}"
-                    :display-value="(contact: any) => contact?.username ?? ''"
+                    :properties="{label: 'name', value: 'id', sublabel: contactSublabel}"
+                    :display-value="(contact: LinkTarget) => contact?.name ?? contact?.username ?? ''"
                     dropdown
                     clearable
                     :classes="{wrapper: 'w-full lg:max-w-xs'}"
@@ -210,6 +211,13 @@
                 </details>
             </form>
         </section>
+        <AddContactModal
+            v-if="choosingDeal && email.id"
+            id="LinkContactModal"
+            :emails="[email]"
+            :preset-company="linkCompany"
+            @saved="onContactCreated"
+        />
     </section>
 </template>
 
@@ -218,6 +226,7 @@ import { useRoute } from 'vue-router';
 
 import type BaseHeading from '~/components/base/BaseHeading.vue';
 import Editor from '~/components/common/Editor.vue';
+import AddContactModal from '~/components/mail/AddContactModal.vue';
 import MailAssistant from '~/components/mail/MailAssistant.vue';
 import SignaturePreview from '~/components/mail/SignaturePreview.vue';
 import { useAsync } from '~/composables/useAsync';
@@ -275,8 +284,21 @@ const detailsRef = ref();
 const choosingDeal = ref(false);
 // The deal picked in «Привязать»: the letter goes into its history (and the reply too)
 const selectedDeal = ref<Deal>();
-const selectedContact = ref<{ id: number; username: string }>();
-const contacts = ref<any[]>([]);
+/** A row of «Контакты» (GET /contacts): a contact (ctr_agent) or a company. */
+type LinkTarget = {
+    id: number;
+    type?: 'ctr_agent' | 'company';
+    name?: string;
+    username?: string;
+    emails?: string[];
+    phones?: string[];
+    company?: { id: number; name: string } | null;
+};
+const selectedContact = ref<LinkTarget>();
+const contacts = ref<LinkTarget[]>([]);
+// a company picked in «Привязать»: the new contact of the sender is made in it (AddContactModal)
+const linkCompany = ref<{ id: number; name: string } | null>(null);
+const linkContactModal = useModal('LinkContactModal');
 const linkBusy = ref(false);
 const lastTemplate = ref<Template>();
 // "" = the shared mailbox; the user's own mailbox when there is one, as before
@@ -365,11 +387,33 @@ const onDealInput = debounce((e: Event) => {
     runDeals(dealService.find({ label: target.value }).exec());
 }, 300);
 
-const onContactInput = debounce(async (e: Event) => {
-    const text = (e.target as HTMLInputElement).value?.trim();
-    const result = await promiseResult(contactService.find({ q: text, role: 'ctr_agent', limit: 20 }).exec());
+/** Contacts and companies for «Привязать»: the latest ones, or those matching the text (q needs a character). */
+async function findLinkTargets(text = '') {
+    const result = await promiseResult(contactService.find(text ? { q: text, limit: 20 } : { limit: 20 }).exec());
     if (result.ok) contacts.value = (result.value as any)?.data ?? [];
-}, 300);
+}
+
+const onContactInput = debounce((e: Event) => findLinkTargets((e.target as HTMLInputElement).value?.trim()), 300);
+
+function contactSublabel(contact: LinkTarget) {
+    if (contact.type === 'company') return 'компания — создать в ней контакт';
+    return contact.company?.name ?? contact.emails?.[0] ?? contact.phones?.[0] ?? '';
+}
+
+// a company: the sender becomes a new contact of it (the modal), then the letter is linked to that contact
+watch(selectedContact, (picked) => {
+    if (picked?.type !== 'company') return;
+    linkCompany.value = { id: picked.id, name: picked.name ?? '' };
+    selectedContact.value = undefined;
+    linkContactModal.open();
+});
+
+async function onContactCreated(created: { id: number; username: string }[]) {
+    const contact = created?.[0];
+    if (!contact) return;
+    selectedContact.value = { id: contact.id, type: 'ctr_agent', name: contact.username };
+    await onLink();
+}
 
 /** The client's address of the letter: its sender (a letter we sent: the first recipient). */
 const counterpart = computed(() => email.value?.outgoing ? (email.value?.to?.[0]?.value ?? '') : (email.value?.from ?? ''));
@@ -433,6 +477,10 @@ watch(transporters, (list) => {
 
 watchEffect(() => {
     if (choosingDeal.value && !deals.value.data.length) runDeals(dealService.find().exec());
+});
+
+watch(choosingDeal, (open) => {
+    if (open && !contacts.value.length) findLinkTargets();
 });
 
 onMounted(() => {

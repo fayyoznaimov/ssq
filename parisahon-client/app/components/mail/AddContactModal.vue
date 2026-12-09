@@ -28,7 +28,8 @@ type ContactDraft = {
     companyFillers: FillerInput[];
 };
 
-const props = defineProps<{ id: string, emails: Email[] }>();
+// presetCompany: the company chosen in «Привязать» of a letter, the new contact goes there
+const props = defineProps<{ id: string, emails: Email[], presetCompany?: CompanyChoice | null }>();
 const modal = useModal(props.id);
 const emits = defineEmits<{
     (e: 'saved', value: User[]): void;
@@ -86,7 +87,7 @@ function buildDrafts() {
             username: guessName(address),
             phone: '',
             fillers: withValues(fillers.value.user),
-            company: null,
+            company: props.presetCompany ? { ...props.presetCompany } : null,
             companyFillers: withValues(fillers.value.company),
         });
     }
@@ -167,7 +168,7 @@ async function onSubmit() {
     modal.close();
 }
 
-watch(() => props.emails, buildDrafts, { deep: true });
+watch(() => [props.emails, props.presetCompany], buildDrafts, { deep: true });
 watch(fillers, buildDrafts);
 
 onMounted(() => {

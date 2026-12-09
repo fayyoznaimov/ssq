@@ -14,6 +14,7 @@ import { EventEmitter2 } from '@nestjs/event-emitter';
 import { Task } from '../task/task.entity';
 import { TaskType } from '../task_type/task_type.entity';
 import { FileService } from '../file/file.service';
+import { RemoteFiles } from '../file/remote-files';
 import { HelperService } from '../helper/helper.service';
 import {
   ChangeAgentContents,
@@ -823,6 +824,7 @@ export class TriggerActionsService {
       if (files.length >= 5) break;
       let buffer: Buffer;
       try {
+        await RemoteFiles.ensure(row.path); // an attachment of a letter still on the mail server (MAIL-F2)
         buffer = await readFile(join(FileService.UPLOADS_DIR, basename(String(row.path))));
       } catch {
         continue; // the row is there, the file is gone from the disk

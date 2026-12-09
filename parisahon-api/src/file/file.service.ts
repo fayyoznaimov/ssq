@@ -21,7 +21,7 @@ import {
 } from '../helper/dto/pagination.dto';
 import { HelperService } from '../helper/helper.service';
 import { WhichFiles } from '../trigger/dto/assign.trigger.dto';
-import { User } from '../user/user.entity';
+import { RoleEnum, User } from '../user/user.entity';
 import { SearchFileDto } from './dto/search.file.dto';
 import { File } from './file.entity';
 import { AuditJournal } from '../audit/audit-journal';
@@ -159,6 +159,16 @@ export class FileService {
     if (limited) {
       await this.limitToUser(qb, access);
     }
+    // the attachments of a letter are files of the CRM once the letter is a client's: in a deal, from a
+    // contact (a client) or written by us. Newsletters, suppliers' offers and other unsorted letters keep
+    // their files inside the letter («Почта»), «Привязать» brings them here; spam and deleted letters never
+    qb.andWhere(
+      `(t0.email_id IS NULL OR EXISTS (SELECT 1 FROM deal_file cdf WHERE cdf."fileId" = t0.id) OR EXISTS (
+        SELECT 1 FROM email ce LEFT JOIN "user" cu ON cu.id = ce.user_id
+         WHERE ce.id = t0.email_id AND ce.deleted_at IS NULL AND NOT ce.is_spam
+           AND (ce.outgoing OR cu.role = :files_client_role)))`,
+      { files_client_role: RoleEnum.CTR_AGENT },
+    );
 
     if (query.from_bytes) {
       qb.andWhere('t0.size >= :from_bytes', { from_bytes: query.from_bytes });

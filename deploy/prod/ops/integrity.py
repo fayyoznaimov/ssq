@@ -27,7 +27,7 @@ LOG = f"{STATE_DIR}/integrity.log"
 QUARANTINE = f"{STATE_DIR}/quarantine"
 FULL_CHECK_BYTES = 3 * 1024 ** 3
 PATHS_SQL = (
-    "SELECT path FROM file WHERE path IS NOT NULL AND path <> '' "
+    "SELECT path FROM file WHERE path IS NOT NULL AND path <> '' AND mail_part IS NULL "
     "UNION SELECT path FROM recording WHERE path IS NOT NULL AND path <> '' "
     "UNION SELECT avatar FROM \"user\" WHERE avatar IS NOT NULL AND avatar <> ''"
 )

@@ -22,6 +22,7 @@ import {
 } from './mail-connection.service';
 import { PendingAttachment, receivedAttachment, removeWritten, writeAttachments } from './mail-files';
 import { MailDealsService } from './mail-deals.service';
+import { MailAttachmentsService } from './mail-attachments.service';
 import { HistoryItem, MailHistoryService } from './mail-history.service';
 import { addressesIn, clip, htmlToText, messageIdOf, messageIdsIn, noNul, safeFileName, splitQuote } from './mail-text';
 import { AuditJournal } from '../audit/audit-journal';
@@ -47,6 +48,13 @@ export interface MailSyncStatus {
 const MAX_ATTEMPTS = 3;
 /** Larger HTML parts lose their embedded images (data: URLs); even larger ones are not kept. */
 const MAX_HTML = 1_500_000;
+/**
+ * MAIL-F2: attachments of received letters are fetched from the mail server when opened, not copied
+ * to the CRM's disk by the sync (EMAIL_ATTACHMENTS_ON_DEMAND=0: copied at once, as before).
+ */
+const ATTACHMENTS_ON_DEMAND = process.env.EMAIL_ATTACHMENTS_ON_DEMAND !== '0';
+/** An image embedded in a letter (Content-ID / inline) below this size is its design, not a document. */
+const INLINE_IMAGE_MAX = Number(process.env.EMAIL_INLINE_IMAGE_MAX_KB || 60) * 1024;
 /** Older letters whose HTML part is read again per mailbox and run. */
 const HTML_BACKFILL_BATCH = 25;
 
@@ -87,6 +95,7 @@ export class MailSyncService implements OnModuleInit, OnModuleDestroy {
     private history: MailHistoryService,
     private mailDeals: MailDealsService,
     private loggerService: LoggerService,
+    private attachments: MailAttachmentsService,
   ) {}
 
   onModuleInit(): void {
@@ -157,6 +166,14 @@ export class MailSyncService implements OnModuleInit, OnModuleDestroy {
       if (linked.letters) this.loggerService.log(`Mail sync: ${linked.letters} letters linked to contacts, ${linked.history} into deals`);
     } catch (error) {
       this.loggerService.warn(`Mail sync: letters of new contacts were not linked: ${(error as Error)?.message}`);
+    }
+
+    // MAIL-F2: the attachments that joined a deal are kept on the CRM's disk (the others stay on the mail server)
+    try {
+      const kept = await this.attachments.keepDealFiles();
+      if (kept) this.loggerService.log(`Mail sync: ${kept} deal files copied from the mail server`);
+    } catch (error) {
+      this.loggerService.warn(`Mail sync: deal files not copied: ${(error as Error)?.message}`);
     }
 
     this.state.last_run_at = started;
@@ -460,16 +477,28 @@ export class MailSyncService implements OnModuleInit, OnModuleDestroy {
     email.from_user = email.from ? await this.userOf(email.from, !email.outgoing) : null;
 
     const attachments: PendingAttachment[] = [];
-    for (const attachment of parsed.attachments || []) {
+    // a letter in Spam or Trash keeps its text only: its files are not written to disk nor listed in
+    // «Файлы» (the original with its attachments stays in the mailbox; taken out of Spam, it is read again)
+    const keepFiles = !email.is_spam && !email.deleted_at;
+    const all = keepFiles ? parsed.attachments || [] : [];
+    for (let index = 0; index < all.length; index++) {
+      const attachment = all[index];
       if (!attachment) continue;
       // an image of the HTML (logo of a signature, a picture in the text) is in the HTML already
       if ((attachment as any).related && imagesInHtml && !/\bcid:/i.test(html ?? '')) continue;
+      // the small pictures of a signature or a newsletter (logo, social icons: «picture.png» ×5) are the
+      // letter's design, not documents, and used to fill «Файлы». A larger embedded picture (a photo or a
+      // screenshot pasted into the text) is kept
+      const embedded = (attachment as any).related || attachment.contentDisposition === 'inline';
+      if (embedded && attachment.contentType?.startsWith('image/') && (attachment.size ?? 0) < INLINE_IMAGE_MAX) continue;
       attachments.push(
         receivedAttachment(
           attachment.content,
           safeFileName(attachment.filename, attachment.contentType?.startsWith('image/') ? 'image' : 'attachment'),
           attachment.size,
           email.from_user ?? undefined,
+          // MAIL-F2: the content stays on the mail server until the file is opened
+          ATTACHMENTS_ON_DEMAND && attachment.checksum ? `${index}:${attachment.checksum}` : undefined,
         ),
       );
     }

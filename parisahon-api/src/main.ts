@@ -7,6 +7,7 @@ import { ValidationPipe } from '@nestjs/common';
 import { SeedService } from './seed/seed.service';
 import { FileService } from './file/file.service';
 import { FileLink } from './file/file-link';
+import { RemoteFiles } from './file/remote-files';
 import { FileLinkInterceptor } from './file/file-link.interceptor';
 import * as express from 'express';
 import * as process from 'process';
@@ -70,6 +71,10 @@ async function bootstrap() {
   app.use(['/uploads', '/api/v1/uploads'], (req: express.Request, res: express.Response, next: express.NextFunction) => {
     if (FileLink.allows(req.originalUrl)) return next();
     res.status(403).type('text/plain').send('The link to the file is not valid or has expired');
+  });
+  // an attachment still on the mail server (MAIL-F2) is fetched to disk before express.static looks
+  app.use(['/uploads', '/api/v1/uploads'], (req: express.Request, _res: express.Response, next: express.NextFunction) => {
+    RemoteFiles.ensure(RemoteFiles.nameOf(req.originalUrl)).finally(() => next());
   });
   app.use(
     ['/uploads', '/api/v1/uploads'],

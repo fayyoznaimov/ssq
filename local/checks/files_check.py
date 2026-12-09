@@ -612,8 +612,10 @@ def main():
     r, _ = upload(deal1, [("files", P + "-own-upload.txt", b"own upload", "text/plain")])
     own_upload = r[1][0]["id"] if r[0] == 201 else 0
     sql("UPDATE file SET uploaded_by = %d WHERE id = %d" % (own["id"], own_upload))
-    mail_id = int(scalar("INSERT INTO email (subject, \"from\") VALUES (%s, %s) RETURNING id" % (q(P + "-scoped-mail"), q("client@example.test"))))
-    own_mail_id = int(scalar("INSERT INTO email (subject, \"from\") VALUES (%s, %s) RETURNING id" % (q(P + "-own-mail"), q(own_mail["email"]))))
+    # letters we wrote (outgoing): their attachments are files of the CRM (MAIL-F1: an unsorted incoming letter's are not)
+    mail_id = int(scalar("INSERT INTO email (subject, \"from\", outgoing) VALUES (%s, %s, true) RETURNING id" % (q(P + "-scoped-mail"), q("client@example.test"))))
+    own_mail_id = int(scalar("INSERT INTO email (subject, \"from\", outgoing) VALUES (%s, %s, true) RETURNING id" % (q(P + "-own-mail"), q(own_mail["email"]))))
+    unsorted_mail_id = int(scalar("INSERT INTO email (subject, \"from\") VALUES (%s, %s) RETURNING id" % (q(P + "-unsorted-mail"), q("newsletter@example.test"))))
 
     def mail_file(name, email):
         return int(scalar(
@@ -622,6 +624,7 @@ def main():
 
     foreign_attachment = mail_file(P + "-attachment.txt", mail_id)
     own_attachment = mail_file(P + "-own-attachment.txt", own_mail_id)
+    unsorted_attachment = mail_file(P + "-unsorted-attachment.txt", unsorted_mail_id)
 
     def listed(token):
         s, b = http("GET", "/files?%s&limit=100" % mine, token=token)
@@ -644,10 +647,12 @@ def main():
     s, rows = listed(admin)
     check("admin still sees every file, the attachments too",
           s == 200 and {in_own_deal, own_upload, foreign_attachment, own_attachment, note_file.get("id")} <= set(rows), sorted(rows))
+    check("MAIL-F1: ... but not the attachment of an unsorted incoming letter (not a client's, in no deal)",
+          s == 200 and unsorted_attachment not in rows, sorted(rows))
     check("... and the deals of a file with their label",
           s == 200 and [d.get("label") for d in (rows.get(own_upload) or {}).get("deals", [])] == [P + "-deal-1"], rows.get(own_upload))
     # the two attachment rows have no file on disk: gone before the orphan checks below
-    sql("DELETE FROM file WHERE id IN (%d, %d)" % (foreign_attachment, own_attachment))
+    sql("DELETE FROM file WHERE id IN (%d, %d, %d)" % (foreign_attachment, own_attachment, unsorted_attachment))
 
     section("Files tab (GET /deals/:id/files, /deals/:id/files/:file_id)")
     s, b = http("GET", "/deals/%d/files?limit=100" % deal1, token=admin)
