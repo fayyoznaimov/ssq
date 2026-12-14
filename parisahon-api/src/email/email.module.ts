@@ -22,6 +22,15 @@ import { MailTemplateService } from './mail-template.service';
 import { MailSignService } from './mail-sign.service';
 import { MailDealsService } from './mail-deals.service';
 import { MailAttachmentsService } from './mail-attachments.service';
+import { EmailDraft } from './email-draft.entity';
+import { MailFolder, MailFolderLetter } from './mail-folder.entity';
+import { MailDraftsService } from './mail-drafts.service';
+import { MailFoldersService } from './mail-folders.service';
+import { MailOutboxService } from './mail-outbox.service';
+import { EmailFlag } from './email-flag.entity';
+import { MailMarksService } from './mail-marks.service';
+import { MailRemindersService } from './mail-reminders.service';
+import { AutomationModule } from '../automation/automation.module';
 
 @Module({
   imports: [
@@ -33,9 +42,14 @@ import { MailAttachmentsService } from './mail-attachments.service';
       Deal,
       EmailTemplate,
       EmailTo,
+      EmailDraft,
+      MailFolder,
+      MailFolderLetter,
+      EmailFlag,
     ]),
     HelperModule,
     RecognitionModule,
+    AutomationModule,
   ],
   providers: [
     MailAssistService,
@@ -50,6 +64,11 @@ import { MailAttachmentsService } from './mail-attachments.service';
     MailTransporterService,
     MailTemplateService,
     MailSignService,
+    MailDraftsService,
+    MailFoldersService,
+    MailOutboxService,
+    MailMarksService,
+    MailRemindersService,
   ],
   controllers: [EmailController],
   exports: [EmailService],

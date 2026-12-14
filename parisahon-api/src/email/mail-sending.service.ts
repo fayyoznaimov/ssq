@@ -40,6 +40,8 @@ export interface SendEmailOptions {
   headers?: Record<string, string>;
   /** the deal of `deal_id`, already checked for the user (EmailService.sendFromForm): the letter goes only there */
   deal?: Deal | null;
+  /** «Переслать»: the letter forwarded (checked for the user), with its HTML part; it goes under the text */
+  forwarded?: Email | null;
 }
 
 /**
@@ -108,6 +110,7 @@ export class MailSendingService {
 
     const to = data.to ?? [];
     const cc = data.cc ?? [];
+    const bcc = data.bcc ?? [];
     assertAttachmentsFit(files);
 
     // The deal the email is written from, even when the recipient is not its contact (unknown: 404
@@ -119,9 +122,10 @@ export class MailSendingService {
     const repliedTo = options.repliedTo ?? null;
     const signature = options.signature ? await this.signatureOf(originatedBy) : '';
     const quote = repliedTo && data.quote !== 'false' ? quoteOf(repliedTo) : '';
+    const forwarded = options.forwarded ? forwardedOf(options.forwarded) : '';
     const text = String(data.body ?? '');
     const forHistory = text + signature;
-    const html = forHistory + quote;
+    const html = forHistory + quote + forwarded;
 
     const references = repliedTo
       ? [...messageIdsIn(repliedTo.reference_ids), ...messageIdsIn(repliedTo.message_id)].slice(-30)
@@ -133,6 +137,8 @@ export class MailSendingService {
       from: { name, address: from },
       to,
       cc,
+      // not in the message the recipients get (nodemailer leaves the header out), only in the envelope
+      ...(bcc.length ? { bcc } : {}),
       subject: data.subject,
       html,
       text: htmlToText(html),
@@ -183,6 +189,7 @@ export class MailSendingService {
     email.message_id = String(mailOptions.messageId);
     email.to = to.map((value) => Object.assign(new EmailTo(), { value }));
     email.cc = cc.map((value) => Object.assign(new EmailCc(), { value }));
+    email.bcc = bcc.length ? bcc.join(', ').slice(0, 20000) : null;
     email.sent_at = new Date();
     // Since we are the ones sending the email, it will be considered already read for us.
     email.read = true;
@@ -282,6 +289,36 @@ function quoteOf(letter: Email): string {
   return (
     `<br><div class="crm-quote"><div>${escapeText([when, who].filter(Boolean).join(', '))} написал(а):</div>` +
     `<blockquote style="margin:0 0 0 0.8ex;border-left:1px solid #ccc;padding-left:1ex">${textToHtml(text.slice(0, 20000))}</blockquote></div>`
+  );
+}
+
+/**
+ * The forwarded letter under the text, as mail programs forward: its header (from, date, subject, to) and
+ * its text or HTML (cleaned, at most 500 KB).
+ */
+function forwardedOf(letter: Email): string {
+  const when = letter.sent_at ? new Date(letter.sent_at).toLocaleString('ru-RU') : '';
+  const who = letter.from_name ? `${letter.from_name} <${letter.from ?? ''}>` : letter.from ?? '';
+  const to = (letter.to ?? []).map((r) => r.value).join(', ');
+  const cc = (letter.cc ?? []).map((r) => r.value).join(', ');
+  const header = [
+    `От: ${who}`,
+    when ? `Дата: ${when}` : '',
+    `Тема: ${letter.subject ?? ''}`,
+    to ? `Кому: ${to}` : '',
+    cc ? `Копия: ${cc}` : '',
+  ]
+    .filter(Boolean)
+    .map((line) => `<div>${escapeText(line)}</div>`)
+    .join('');
+  const content = letter.html
+    ? safeHtml(letter.html)
+    : letter.outgoing
+      ? safeHtml(String(letter.body ?? ''))
+      : textToHtml(String(letter.body ?? ''));
+  return (
+    `<br><div class="crm-forward"><div>---------- Пересылаемое сообщение ----------</div>${header}<br>` +
+    `${content.slice(0, 500_000)}</div>`
   );
 }
 

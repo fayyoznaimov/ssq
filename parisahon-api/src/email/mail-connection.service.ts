@@ -15,6 +15,11 @@ import { decryptMailPassword } from './mail-secret';
 /** `Email.mail_account` of the shared mailbox of the server settings (EMAIL_DEFAULT_USER). */
 export const SHARED_ACCOUNT = 0;
 
+/** The Archive folder of the mail server (cPanel: INBOX.Archive), EMAIL_ARCHIVE_MAILBOX. */
+export function archiveMailbox(): string {
+  return (process.env.EMAIL_ARCHIVE_MAILBOX ?? '').trim() || 'INBOX.Archive';
+}
+
 /** A mailbox the CRM reads: the shared one (id 0) or an employee's (the email_transporter id). */
 export interface MailAccount {
   id: number;

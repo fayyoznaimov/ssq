@@ -4,7 +4,9 @@ import {
   ArrayNotEmpty,
   IsArray,
   IsBooleanString,
+  IsDateString,
   IsEmail,
+  IsInt,
   IsNumberString,
   IsOptional,
   IsString,
@@ -32,10 +34,23 @@ const emptyToUndefined = ({ value }: { value: unknown }) => {
   return typeof value === 'number' || typeof value === 'boolean' ? String(value) : value;
 };
 
+/**
+ * Ids as the forms send them: a list, or one field "1,2,3". '' (the field sent empty) is an empty list:
+ * «none of them»; a missing field stays undefined: «all of them».
+ */
+export function splitIds({ value }: { value: unknown }): number[] | unknown {
+  if (value === undefined || value === null) return value;
+  const list = Array.isArray(value) ? value : [value];
+  return list
+    .flatMap((item) => String(item ?? '').split(/[,;\s]+/))
+    .filter(Boolean)
+    .map((item) => Number(item));
+}
+
 function badAddresses(args: ValidationArguments): string {
   const values = Array.isArray(args.value) ? args.value : [args.value];
   const bad = values.filter((v) => !isEmail(String(v ?? '')));
-  const field = args.property === 'cc' ? 'Копия' : 'Кому';
+  const field = args.property === 'cc' ? 'Копия' : args.property === 'bcc' ? 'Скрытая копия' : 'Кому';
   return `Неверный адрес почты в поле «${field}»: ${bad.join(', ') || String(args.value ?? '')}`;
 }
 
@@ -95,4 +110,49 @@ export class SendEmailDto {
   @ArrayMaxSize(50, { message: 'Не больше 50 адресов в копии' })
   @IsEmail(undefined, { each: true, message: badAddresses })
   cc: string[];
+
+  /** Скрытая копия: the recipients get the letter, the others do not see them. */
+  @IsOptional()
+  @Transform(splitAddresses)
+  @IsArray({ message: 'Неверный список адресов в поле «Скрытая копия»' })
+  @ArrayMaxSize(50, { message: 'Не больше 50 адресов в скрытой копии' })
+  @IsEmail(undefined, { each: true, message: badAddresses })
+  bcc: string[];
+
+  /** «Переслать»: the letter forwarded (one the user may read); it goes under the text, its files with it. */
+  @IsOptional()
+  @Transform(emptyToUndefined)
+  @IsNumberString(undefined, { message: 'Неверное письмо для пересылки' })
+  forward_of_email_id: number;
+
+  /** The files of the forwarded letter that go too; not given: all of them, '' (empty): none. */
+  @IsOptional()
+  @Transform(splitIds)
+  @IsArray({ message: 'Неверный список вложений пересылаемого письма' })
+  @IsInt({ each: true, message: 'Неверный список вложений пересылаемого письма' })
+  forward_file_ids: number[];
+
+  /** The draft the letter was written in: its saved files go too, and it is gone once the letter is sent. */
+  @IsOptional()
+  @Transform(emptyToUndefined)
+  @IsNumberString(undefined, { message: 'Неверный черновик' })
+  draft_id: number;
+
+  /** «Отправить позже»: the moment the letter goes (it waits in «Черновики» till then). */
+  @IsOptional()
+  @Transform(emptyToUndefined)
+  @IsDateString({}, { message: 'Неверное время отправки' })
+  send_at: string;
+
+  /** «Отменить отправку»: the letter waits so many seconds (3–60) and can be taken back meanwhile */
+  @IsOptional()
+  @Transform(emptyToUndefined)
+  @IsNumberString(undefined, { message: 'Неверное время отмены отправки' })
+  undo_seconds: string;
+
+  /** «Напомнить, если не ответят»: a task in so many days (1–30) when no answer came */
+  @IsOptional()
+  @Transform(emptyToUndefined)
+  @IsNumberString(undefined, { message: 'Неверный срок напоминания' })
+  remind_days: string;
 }

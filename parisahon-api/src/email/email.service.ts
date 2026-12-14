@@ -1,4 +1,9 @@
 import { BadRequestException, HttpException, Injectable, Logger } from '@nestjs/common';
+import { DataSource } from 'typeorm';
+import * as fs from 'fs/promises';
+import { basename, join } from 'path';
+import { FileService } from '../file/file.service';
+import { RemoteFiles } from '../file/remote-files';
 import { Request } from 'express';
 import { Access } from '../auth/access';
 import { AuthUser } from '../auth/auth.guard';
@@ -11,8 +16,12 @@ import { CreateTemplateDto } from './dto/create.template.dto';
 import { CreateTransporterDto } from './dto/create.transporter.dto';
 import { FetchEmailToDto } from './dto/fetch.email.to.dto';
 import { SearchEmailDto } from './dto/search.email.dto';
+import { SaveDraftDto } from './dto/save.draft.dto';
 import { SendEmailDto } from './dto/send.email.dto';
 import { Email } from './email.entity';
+import { MailAttachmentsService } from './mail-attachments.service';
+import { DraftView, MailDraftsService } from './mail-drafts.service';
+import { MailFoldersService } from './mail-folders.service';
 import { DealFromLetters, MailDealsService } from './mail-deals.service';
 import { MailboxService, toAuthUser } from './mailbox.service';
 import { MailSendingService, SendEmailOptions } from './mail-sending.service';
@@ -45,7 +54,11 @@ export class EmailService {
     private transporters: MailTransporterService,
     private templates: MailTemplateService,
     private signs: MailSignService,
+    private drafts: MailDraftsService,
+    private folders: MailFoldersService,
+    private attachments: MailAttachmentsService,
     private helperService: HelperService,
+    private dataSource: DataSource,
   ) {}
 
   /**
@@ -79,8 +92,11 @@ export class EmailService {
     return this.mailbox.fetchLocalEmails(query, user, authUser);
   }
 
-  fetchOneLocalEmail(id: number, user: User, authUser: AuthUser = null) {
-    return this.mailbox.fetchOneLocalEmail(id, user, authUser);
+  /** One letter as the letter page shows it, with the user's folders it is in. */
+  async fetchOneLocalEmail(id: number, user: User, authUser: AuthUser = null) {
+    const email = await this.mailbox.fetchOneLocalEmail(id, user, authUser);
+    (email as any).folders = await this.folders.foldersOf(email.id, user);
+    return email;
   }
 
   markRead(ids: number[], user: User) {
@@ -165,7 +181,10 @@ export class EmailService {
     originatedBy: User,
     files: Array<Express.Multer.File> = [],
     authUser: AuthUser | null = null,
-  ): Promise<{ id: number; message_id: string }> {
+    options: { scheduled?: boolean } = {},
+  ): Promise<{ id: number; message_id: string } | { scheduled: true; draft: DraftView }> {
+    // the draft the letter was written in (the user's own): its saved files go too, it goes when sent
+    const draft = data.draft_id && !options.scheduled ? await this.drafts.own(+data.draft_id, originatedBy) : null;
     const repliedTo = data.reply_to_email_id
       ? await this.mailbox.accessibleLetter(+data.reply_to_email_id, originatedBy)
       : null;
@@ -174,12 +193,121 @@ export class EmailService {
     const deal = data.deal_id
       ? await this.mailDeals.writableDeal(+data.deal_id, new Access(authUser ?? toAuthUser(originatedBy)))
       : null;
-    const saved = await this.sending.sendEmail(data, originatedBy, files, {
+    // «Переслать»: a letter the user may read, its files (those chosen) go with it
+    const forwarded = data.forward_of_email_id
+      ? await this.mailbox.accessibleLetter(+data.forward_of_email_id, originatedBy, ['from_user', 'files'])
+      : null;
+
+    // «Отменить отправку»: the letter waits a few seconds as one set to go later; «Отменить» takes it back
+    const undo = Number(data.undo_seconds ?? 0);
+    if (undo > 0 && !data.send_at && !options.scheduled) {
+      const sendAt = new Date(Date.now() + Math.min(Math.max(Math.round(undo), 3), 60) * 1000);
+      return { scheduled: true, draft: await this.drafts.schedule(originatedBy, data, files, sendAt, draft) };
+    }
+
+    // «Отправить позже»: checked as above, kept till its time (a moment in the past or the next half
+    // minute: sent now)
+    if (data.send_at && !options.scheduled) {
+      const sendAt = new Date(data.send_at);
+      if (Number.isNaN(sendAt.getTime())) throw new BadRequestException('Неверное время отправки');
+      if (sendAt.getTime() > Date.now() + 366 * 86400_000) {
+        throw new BadRequestException('Отправку можно запланировать не дальше чем на год вперёд');
+      }
+      if (sendAt.getTime() > Date.now() + 30_000) {
+        return { scheduled: true, draft: await this.drafts.schedule(originatedBy, data, files, sendAt, draft) };
+      }
+    }
+
+    const all = [
+      ...files,
+      ...(draft ? await this.drafts.filesOf(draft) : []),
+      ...(forwarded ? await forwardedFiles(forwarded, data.forward_file_ids) : []),
+    ];
+    const saved = await this.sending.sendEmail(data, originatedBy, all, {
       signature: data.with_signature === 'true',
       repliedTo,
       deal,
+      forwarded,
     });
+    if (draft) await this.drafts.drop(draft.id).catch(() => undefined);
+    // «Напомнить, если не ответят»
+    const days = Number(data.remind_days);
+    if (Number.isInteger(days) && days >= 1 && days <= 30) {
+      await this.dataSource
+        .query(`UPDATE email SET remind_at = now() + make_interval(days => $2), remind_by_id = $3 WHERE id = $1`, [saved.id, days, originatedBy.id])
+        .catch(() => undefined);
+    }
     return { id: saved.id, message_id: saved.message_id };
+  }
+
+  // Drafts and letters set to go later («Черновики»)
+
+  /** «Отменить отправку»: the letter set to go is a draft again. */
+  cancelScheduled(id: number, user: User) {
+    return this.drafts.cancel(id, user);
+  }
+
+  listDrafts(user: User) {
+    return this.drafts.list(user);
+  }
+
+  getDraft(id: number, user: User) {
+    return this.drafts.get(id, user);
+  }
+
+  saveDraft(user: User, data: SaveDraftDto, files: Array<Express.Multer.File> = []) {
+    return this.drafts.save(user, data, files);
+  }
+
+  removeDraftFile(id: number, fileId: string, user: User) {
+    return this.drafts.removeFile(id, fileId, user);
+  }
+
+  removeDraft(id: number, user: User) {
+    return this.drafts.remove(id, user);
+  }
+
+  // Folders of the user's own («Мои папки»)
+
+  listFolders(user: User) {
+    return this.folders.list(user);
+  }
+
+  createFolder(user: User, name: string) {
+    return this.folders.create(user, name);
+  }
+
+  renameFolder(id: number, user: User, name: string) {
+    return this.folders.rename(id, user, name);
+  }
+
+  removeFolder(id: number, user: User) {
+    return this.folders.remove(id, user);
+  }
+
+  addToFolder(id: number, user: User, ids: number[]) {
+    return this.folders.addLetters(id, user, ids);
+  }
+
+  removeFromFolder(id: number, user: User, ids: number[]) {
+    return this.folders.removeLetters(id, user, ids);
+  }
+
+  // The conversation, the pictures of a letter, the archive
+
+  thread(id: number, user: User) {
+    return this.mailbox.thread(id, user);
+  }
+
+  /** The pictures the letter's HTML shows by cid: (they stay on the mail server). */
+  async inlineImages(id: number, user: User): Promise<Record<string, string>> {
+    const letter = await this.mailbox.accessibleLetter(id, user, []);
+    if (!letter.html || !/\bcid:/i.test(letter.html)) return {};
+    return this.attachments.inlineImages(letter);
+  }
+
+  setArchived(id: number, user: User, archived: boolean) {
+    return this.mailbox.setArchived(id, user, archived);
   }
 
   // Sender accounts
@@ -247,4 +375,36 @@ export class EmailService {
   deleteUserSign(user_id: number, request: Request) {
     return this.signs.deleteUserSign(user_id, request);
   }
+}
+
+/**
+ * The files of a forwarded letter as uploads (`ids`: those chosen; not given: all). A file still on the
+ * mail server (MAIL-F2) is fetched first; one that cannot be read stops the sending with its name.
+ */
+async function forwardedFiles(letter: Email, ids?: number[]): Promise<Express.Multer.File[]> {
+  const chosen = (letter.files ?? []).filter((file) => !ids || ids.includes(file.id));
+  if (ids?.some((id) => !(letter.files ?? []).some((file) => file.id === id))) {
+    throw new BadRequestException('Выбранного вложения нет в пересылаемом письме');
+  }
+  const out: Express.Multer.File[] = [];
+  for (const file of chosen) {
+    await RemoteFiles.ensure(file.path);
+    let buffer: Buffer;
+    try {
+      buffer = await fs.readFile(join(FileService.UPLOADS_DIR, basename(file.path)));
+    } catch {
+      throw new BadRequestException(
+        `Вложение «${file.name}» пересылаемого письма недоступно (письма уже нет на почтовом сервере): уберите его из письма`,
+      );
+    }
+    out.push({
+      fieldname: 'files',
+      originalname: file.name,
+      encoding: '7bit',
+      mimetype: 'application/octet-stream',
+      size: buffer.length,
+      buffer,
+    } as Express.Multer.File);
+  }
+  return out;
 }

@@ -7,7 +7,7 @@ import { DataSource } from 'typeorm';
 import { FileService } from '../file/file.service';
 import { RemoteFiles } from '../file/remote-files';
 import { LoggerService } from '../helper/logger.service';
-import { MailConnectionService, SHARED_ACCOUNT } from './mail-connection.service';
+import { MailConnectionService, SHARED_ACCOUNT, archiveMailbox } from './mail-connection.service';
 
 /** The letter on the mail server that holds a file left there (MAIL-F2). */
 interface RemoteRow {
@@ -24,6 +24,11 @@ interface RemoteRow {
 /** Deal files fetched from the mail server per sync run (they are kept on the CRM's disk). */
 const DEAL_FILES_PER_RUN = 20;
 
+/** The pictures of one letter shown by cid: at most this much together (a letter of photos shows the first ones). */
+const INLINE_TOTAL_MAX = 12 * 1024 * 1024;
+const INLINE_CACHE_MS = 10 * 60 * 1000;
+const INLINE_CACHE_LETTERS = 30;
+
 /**
  * MAIL-F2: the attachments of received letters stay on the mail server until they are needed. The sync
  * makes their rows (name, size: the letter and «Файлы» list them) with `mail_part`; the content is read
@@ -35,6 +40,8 @@ const DEAL_FILES_PER_RUN = 20;
 export class MailAttachmentsService implements OnModuleInit {
   /** file name -> the fetch under way: two requests for one file read the letter once */
   private readonly running = new Map<string, Promise<boolean>>();
+  /** letter id -> its pictures by cid, for a while: the letter is opened again and again */
+  private readonly inlineCache = new Map<number, { at: number; images: Record<string, string> }>();
 
   constructor(
     private dataSource: DataSource,
@@ -53,6 +60,57 @@ export class MailAttachmentsService implements OnModuleInit {
     const job = this.fetchOnce(name).finally(() => this.running.delete(name));
     this.running.set(name, job);
     return job;
+  }
+
+  /**
+   * The pictures a letter's HTML shows by `cid:` (a logo, a photo pasted into the text): read from the letter
+   * on the mail server and given as data: URLs, at most INLINE_TOTAL_MAX together. They are not files of the
+   * CRM (MAIL-F1 does not keep the small ones), so the letter page asks for them when it shows the letter.
+   */
+  async inlineImages(email: {
+    id: number;
+    email_id: number | null;
+    uidvalidity: string | null;
+    from_mailbox: string | null;
+    mail_account: number | null;
+    message_id: string | null;
+  }): Promise<Record<string, string>> {
+    const cached = this.inlineCache.get(email.id);
+    if (cached && Date.now() - cached.at < INLINE_CACHE_MS) return cached.images;
+    const images: Record<string, string> = {};
+    try {
+      const source = await this.letterSource({
+        file_id: 0,
+        path: '',
+        mail_part: '',
+        uid: email.email_id,
+        uidvalidity: email.uidvalidity,
+        mailbox: email.from_mailbox,
+        account: email.mail_account,
+        message_id: email.message_id,
+      });
+      if (!source) return images;
+      const parsed = await simpleParser(source);
+      let total = 0;
+      for (const attachment of parsed.attachments ?? []) {
+        const cid = String(attachment.cid ?? attachment.contentId ?? '').replace(/^<|>$/g, '').trim();
+        const type = String(attachment.contentType ?? '').toLowerCase();
+        if (!cid || !type.startsWith('image/') || !attachment.content) continue;
+        // an SVG can carry scripts: it is not shown as a picture of the letter
+        if (type.includes('svg')) continue;
+        total += attachment.content.length;
+        if (total > INLINE_TOTAL_MAX) break;
+        images[cid] = `data:${type};base64,${attachment.content.toString('base64')}`;
+      }
+    } catch (error) {
+      this.loggerService.warn(`Mail letter ${email.id}: pictures not read from the mail server: ${(error as Error)?.message}`);
+      return images;
+    }
+    this.inlineCache.set(email.id, { at: Date.now(), images });
+    while (this.inlineCache.size > INLINE_CACHE_LETTERS) {
+      this.inlineCache.delete(this.inlineCache.keys().next().value as number);
+    }
+    return images;
   }
 
   /** The files of deals still on the mail server are copied to disk (after each sync run). */
@@ -115,7 +173,7 @@ export class MailAttachmentsService implements OnModuleInit {
   private async letterSource(row: RemoteRow): Promise<Buffer | null> {
     const account = Number(row.account ?? SHARED_ACCOUNT);
     const { inbox, sent, spam, trash } = this.connection.mailboxes;
-    const folders = [...new Set([row.mailbox, inbox, sent, trash, spam].filter((f): f is string => !!f))];
+    const folders = [...new Set([row.mailbox, inbox, sent, archiveMailbox(), trash, spam].filter((f): f is string => !!f))];
     for (const folder of folders) {
       const source = await this.connection
         .withMailbox(

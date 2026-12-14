@@ -35,6 +35,9 @@ import { MailAccessGuard } from './mail-access.guard';
 import { MailAssistService } from './mail-assist.service';
 import { AssistEmailDto } from './dto/assist.email.dto';
 import { CreateDealsFromLettersDto, LinkLetterContactsDto, LinkLetterDto, MarkReadDto } from './dto/create.deals.dto';
+import { FolderLettersDto, SaveDraftDto, SaveFolderDto } from './dto/save.draft.dto';
+import { FlagLettersDto, RemindDto, ResponsibleDto } from './dto/mail-marks.dto';
+import { MailMarksService } from './mail-marks.service';
 
 @UseGuards(AuthGuard, MailAccessGuard)
 @Controller('emails')
@@ -43,7 +46,50 @@ export class EmailController {
     private mailAssist: MailAssistService,
     private emailService: EmailService,
     private helperService: HelperService,
+    private marks: MailMarksService,
   ) { }
+
+  /** The numbers beside the folders: unread in «Входящие» and «Спам», flagged, «Назначенные мне». */
+  @Get('counters')
+  async counters(@Req() request: Request) {
+    return this.marks.counters(await this.helperService.extractUserFromRequest(request));
+  }
+
+  /** The staff a letter can be given to («Ответственный»). */
+  @Get('staff')
+  async staff() {
+    return this.marks.staff();
+  }
+
+  /** «Отметить все прочитанными»: the unread letters of the list (the same filters as GET /emails). */
+  @Patch('read-all')
+  async readAll(@Query() query: SearchEmailDto, @Req() request: Request) {
+    return this.marks.readAll(query, await this.helperService.extractUserFromRequest(request));
+  }
+
+  /** «Отметить флажком» / «Снять флажок» (the user's own mark). */
+  @Patch('flag')
+  async flag(@Body() data: FlagLettersDto, @Req() request: Request) {
+    return this.marks.flag(data.ids, data.flagged, await this.helperService.extractUserFromRequest(request));
+  }
+
+  /** «Ответственный» of the letters (null: nobody). */
+  @Patch('responsible')
+  async responsible(@Body() data: ResponsibleDto, @Req() request: Request) {
+    return this.marks.setResponsible(data.ids, data.user_id ?? null, await this.helperService.extractUserFromRequest(request));
+  }
+
+  /** «Напомнить, если не ответят» on a letter we sent (days: null — not to remind). */
+  @Patch(':id/remind')
+  async remind(@Param('id', ParseIntPipe) id: number, @Body() data: RemindDto, @Req() request: Request) {
+    return this.marks.remind(id, data.days ?? null, await this.helperService.extractUserFromRequest(request));
+  }
+
+  /** «Отменить отправку»: the letter set to go is a draft again. */
+  @Post('drafts/:id/cancel')
+  async cancelScheduled(@Param('id', ParseIntPipe) id: number, @Req() request: Request) {
+    return this.emailService.cancelScheduled(id, await this.helperService.extractUserFromRequest(request));
+  }
 
   @Get('sync')
   async synchronize(
@@ -208,6 +254,35 @@ export class EmailController {
     );
   }
 
+  /** «Черновики»: the user's drafts and the letters set to go later. */
+  @Get('drafts')
+  async listDrafts(@Req() request: Request) {
+    return this.emailService.listDrafts(await this.helperService.extractUserFromRequest(request));
+  }
+
+  @Get('drafts/:id')
+  async getDraft(@Param('id', ParseIntPipe) id: number, @Req() request: Request) {
+    return this.emailService.getDraft(id, await this.helperService.extractUserFromRequest(request));
+  }
+
+  /** «Мои папки»: the user's folders with the number of letters. */
+  @Get('folders')
+  async listFolders(@Req() request: Request) {
+    return this.emailService.listFolders(await this.helperService.extractUserFromRequest(request));
+  }
+
+  /** The conversation of the letter (oldest first); [] when it is alone. */
+  @Get(':id/thread')
+  async thread(@Param('id', ParseIntPipe) id: number, @Req() request: Request) {
+    return this.emailService.thread(id, await this.helperService.extractUserFromRequest(request));
+  }
+
+  /** The pictures the letter shows by cid: as data: URLs ({ cid: url }). */
+  @Get(':id/inline')
+  async inlineImages(@Param('id', ParseIntPipe) id: number, @Req() request: Request) {
+    return this.emailService.inlineImages(id, await this.helperService.extractUserFromRequest(request));
+  }
+
   @Get(':id')
   async fetchOne(
     @Param('id', ParseIntPipe) id: number,
@@ -218,6 +293,75 @@ export class EmailController {
       await this.helperService.extractUserFromRequest(request),
       request['user'],
     );
+  }
+
+  /** «В архив»: out of «Входящие» / «Отправленные» (and into the Archive folder of the mail server). */
+  @Patch(':id/archive')
+  async archive(@Param('id', ParseIntPipe) id: number, @Req() request: Request): Promise<void> {
+    return this.emailService.setArchived(id, await this.helperService.extractUserFromRequest(request), true);
+  }
+
+  /** «Вернуть из архива» */
+  @Patch(':id/unarchive')
+  async unarchive(@Param('id', ParseIntPipe) id: number, @Req() request: Request): Promise<void> {
+    return this.emailService.setArchived(id, await this.helperService.extractUserFromRequest(request), false);
+  }
+
+  /** Saves a draft (new files in `files` are added to its saved ones); a new draft without `id`. */
+  @Post('drafts')
+  @HttpCode(200)
+  @UseInterceptors(FilesInterceptor('files', 20, FileService.getMemoryUploadOptions()))
+  async saveDraft(
+    @UploadedFiles() files: Array<Express.Multer.File>,
+    @Body() data: SaveDraftDto,
+    @Req() request: Request,
+  ) {
+    return this.emailService.saveDraft(await this.helperService.extractUserFromRequest(request), data, files ?? []);
+  }
+
+  @Delete('drafts/:id/files/:fileId')
+  async removeDraftFile(
+    @Param('id', ParseIntPipe) id: number,
+    @Param('fileId') fileId: string,
+    @Req() request: Request,
+  ) {
+    return this.emailService.removeDraftFile(id, fileId, await this.helperService.extractUserFromRequest(request));
+  }
+
+  /** Deletes a draft, or cancels a letter set to go later. */
+  @Delete('drafts/:id')
+  async removeDraft(@Param('id', ParseIntPipe) id: number, @Req() request: Request): Promise<void> {
+    return this.emailService.removeDraft(id, await this.helperService.extractUserFromRequest(request));
+  }
+
+  @Post('folders')
+  async createFolder(@Body() data: SaveFolderDto, @Req() request: Request) {
+    return this.emailService.createFolder(await this.helperService.extractUserFromRequest(request), data.name);
+  }
+
+  @Patch('folders/:id')
+  async renameFolder(@Param('id', ParseIntPipe) id: number, @Body() data: SaveFolderDto, @Req() request: Request) {
+    return this.emailService.renameFolder(id, await this.helperService.extractUserFromRequest(request), data.name);
+  }
+
+  /** The folder goes; its letters stay. */
+  @Delete('folders/:id')
+  async removeFolder(@Param('id', ParseIntPipe) id: number, @Req() request: Request): Promise<void> {
+    return this.emailService.removeFolder(id, await this.helperService.extractUserFromRequest(request));
+  }
+
+  /** Puts letters into the folder. */
+  @Post('folders/:id/letters')
+  @HttpCode(200)
+  async addToFolder(@Param('id', ParseIntPipe) id: number, @Body() data: FolderLettersDto, @Req() request: Request) {
+    return this.emailService.addToFolder(id, await this.helperService.extractUserFromRequest(request), data.ids);
+  }
+
+  /** Takes letters out of the folder. */
+  @Post('folders/:id/letters/remove')
+  @HttpCode(200)
+  async removeFromFolder(@Param('id', ParseIntPipe) id: number, @Body() data: FolderLettersDto, @Req() request: Request) {
+    return this.emailService.removeFromFolder(id, await this.helperService.extractUserFromRequest(request), data.ids);
   }
 
   @Patch(':id/mark-as-spam')

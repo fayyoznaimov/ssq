@@ -7,6 +7,7 @@ import {
   IsOptional,
   IsString,
   Length,
+  Matches,
 } from 'class-validator';
 
 export class SearchEmailDto extends PaginationRequestDto {
@@ -69,4 +70,35 @@ export class SearchEmailDto extends PaginationRequestDto {
   @IsOptional()
   @IsBooleanString()
   of_client: string;
+
+  /** "true": «Архив»; otherwise the archived letters are not in «Входящие» / «Отправленные» */
+  @IsOptional()
+  @IsBooleanString()
+  archived: string;
+
+  /** a folder of the user's own («Мои папки»): its letters, archived ones too */
+  @IsOptional()
+  @IsNumberString()
+  folder_id: string;
+
+  /** one row per conversation (its newest letter of the list, with thread_count / thread_ids / thread_unread) */
+  @IsOptional()
+  @IsBooleanString()
+  threads: string;
+
+  /** «Поиск»: every word in the sender, the subject, the text, the recipients or the names of the files */
+  @IsOptional()
+  @IsString()
+  @Length(1, 200)
+  search: string;
+
+  /** «Отмеченные флажком» by the user (archived letters too) */
+  @IsOptional()
+  @IsBooleanString()
+  flagged: string;
+
+  /** «Назначенные мне» ("me") or a staff member's id: the letters they are responsible for */
+  @IsOptional()
+  @Matches(/^(me|\d{1,9})$/, { message: 'Неверный ответственный' })
+  responsible: string;
 }

@@ -345,6 +345,8 @@ CREATE TEMP TABLE _d AS SELECT id FROM deal WHERE label LIKE 'AUDITML-%';
 CREATE TEMP TABLE _e AS SELECT id FROM email WHERE subject LIKE '%AUDITML-%' OR sent_by_id IN (SELECT id FROM _u)
    OR user_id IN (SELECT id FROM _u);
 
+DELETE FROM email_draft WHERE subject LIKE '%AUDITML-%' OR user_id IN (SELECT id FROM _u);
+DELETE FROM mail_folder WHERE name LIKE 'AUDITML-%' OR user_id IN (SELECT id FROM _u);
 DELETE FROM event WHERE deal_id IN (SELECT id FROM _d) OR user_id IN (SELECT id FROM _u)
    OR target_user_id IN (SELECT id FROM _u) OR after_state::text LIKE '%AUDITML-%';
 DELETE FROM deal_file WHERE "fileId" IN (SELECT id FROM file WHERE email_id IN (SELECT id FROM _e));
@@ -355,8 +357,8 @@ DELETE FROM email WHERE id IN (SELECT id FROM _e);
 DELETE FROM email_transporter WHERE user_id IN (SELECT id FROM _u);
 DELETE FROM email_template WHERE created_by IN (SELECT id FROM _u);
 DELETE FROM notification WHERE company_id IN (SELECT id FROM _c);
-DELETE FROM bot_reminder WHERE task_id IN (SELECT id FROM task WHERE deal_id IN (SELECT id FROM _d) OR label LIKE 'AUDITML-%');
-DELETE FROM task WHERE deal_id IN (SELECT id FROM _d) OR label LIKE 'AUDITML-%';
+DELETE FROM bot_reminder WHERE task_id IN (SELECT id FROM task WHERE deal_id IN (SELECT id FROM _d) OR label LIKE '%AUDITML-%');
+DELETE FROM task WHERE deal_id IN (SELECT id FROM _d) OR label LIKE '%AUDITML-%';
 DELETE FROM deal_stage_record WHERE deal_id IN (SELECT id FROM _d);
 DELETE FROM deal_user WHERE "dealId" IN (SELECT id FROM _d) OR "userId" IN (SELECT id FROM _u);
 DELETE FROM deal_product WHERE deal_id IN (SELECT id FROM _d);
@@ -378,6 +380,8 @@ UNION ALL SELECT 'deal', count(*) FROM deal WHERE label LIKE 'AUDITML-%'
 UNION ALL SELECT 'company', count(*) FROM company WHERE name LIKE 'AUDITML-%'
 UNION ALL SELECT 'user', count(*) FROM "user" WHERE username LIKE 'AUDITML-%' OR email LIKE 'auditml-%@example.test'
 UNION ALL SELECT 'event', count(*) FROM event WHERE after_state::text LIKE '%AUDITML-%'
+UNION ALL SELECT 'email_draft', count(*) FROM email_draft WHERE subject LIKE '%AUDITML-%'
+UNION ALL SELECT 'mail_folder', count(*) FROM mail_folder WHERE name LIKE 'AUDITML-%'
 """
 
 
@@ -736,6 +740,8 @@ def main():
 
     mail_files({"shared": shared, "company_id": company_id})
 
+    mail_client({"shared": shared, "agent_b": agent_b, "admin_id": admin_id, "contact_id": contact_id})
+
     # ----------------------------------------------------------------- MAIL-R2
     section("MAIL-R2: a letter moved into INBOX by hand (old arrival date, new uid) is fetched")
     inbox = env("EMAIL_MAIN_MAILBOX") or "INBOX"
@@ -790,8 +796,11 @@ def main():
     check("MAIL-15: the three mail forms let the server add the signature (with_signature), none puts it into the editor",
           all("with_signature" in text and "SignaturePreview" in text for text in (reply_form, single, new_form))
           and "+ sign" not in reply_form and "+ sign" not in single)
-    check("MAIL-11 / MAIL-12: the letter page replies in the thread (reply_to_email_id), shows HTML only cleaned (letterView) and folds the quote",
-          "reply_to_email_id" in single and "letterView(" in single and "Показать цитату" in single)
+    check("MAIL-11 / MAIL-12: the letter page replies in the thread (reply_to_email_id), shows HTML only cleaned (letterParts, MailBody) and folds the quote",
+          "reply_to_email_id" in single and "<ConversationLetter" in single
+          and "letterParts(" in read_file(CLIENT, os.path.join("components", "mail", "ConversationLetter.vue"))
+          and "<MailBody" in read_file(CLIENT, os.path.join("components", "mail", "ConversationLetter.vue"))
+          and "Показать цитату" in read_file(CLIENT, os.path.join("components", "mail", "ConversationLetter.vue")))
     check("MAIL-13: the assistant is in the mail forms and translates to Russian and Uzbek",
           "MailAssistant" in single and "MailAssistant" in new_form
           and "'russian'" in read_file(CLIENT, os.path.join("components", "mail", "MailAssistant.vue")))
@@ -1252,6 +1261,542 @@ out.ok = true;
     check("client: the link panel names contacts by `name`, has no role filter, loads the list on opening, a company opens the new contact form",
           "label: 'name'" in single and "role: 'ctr_agent'" not in single and "findLinkTargets()" in single
           and 'id="LinkContactModal"' in single and ':preset-company="linkCompany"' in single and "props.presetCompany" in modal)
+
+
+def multipart(path, fields, files=(), token=None):
+    """POST multipart/form-data (the forms' way, with files): (status, parsed json | text)."""
+    boundary = "----auditml" + secrets.token_hex(8)
+    chunks = []
+    for name, value in fields:
+        chunks.append(('--%s\r\nContent-Disposition: form-data; name="%s"\r\n\r\n%s\r\n' % (boundary, name, value)).encode("utf-8"))
+    for name, filename, content, ctype in files:
+        chunks.append(('--%s\r\nContent-Disposition: form-data; name="%s"; filename="%s"\r\nContent-Type: %s\r\n\r\n'
+                       % (boundary, name, filename, ctype)).encode("utf-8") + content + b"\r\n")
+    chunks.append(("--%s--\r\n" % boundary).encode("utf-8"))
+    request = urllib.request.Request(BASE + path, data=b"".join(chunks), method="POST", headers={
+        "Content-Type": "multipart/form-data; boundary=" + boundary, "Accept": "application/json",
+        "Authorization": "Bearer " + (token or TOKEN)})
+    try:
+        with urllib.request.urlopen(request, timeout=120) as response:
+            status, text = response.status, response.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as error:
+        status, text = error.code, error.read().decode("utf-8", "replace")
+    try:
+        return status, (json.loads(text) if text else None)
+    except ValueError:
+        return status, text
+
+
+def mail_client(x):
+    """MAIL-C1 (2026-12-14): the mail as a full mail client: letters shown with their design (the client), BCC,
+    forwarding with the files, drafts with files, sending later, the conversation, the archive, own folders,
+    the pictures of a letter (cid:)."""
+    shared, agent_b, admin_id = x["shared"], x["agent_b"], x["admin_id"]
+    archive = "INBOX.Archive"
+
+    def inbox_of(address, subject, tries=10):
+        """The letter `subject` in the mailbox `address` of the stand: {n, src} (its source, cut)."""
+        for _ in range(tries):
+            out = personal(address, """
+const lock = await p.getMailboxLock('INBOX');
+try {
+  const uids = (await p.search({ subject: %s }, { uid: true })) || [];
+  out.n = uids.length;
+  if (uids.length) out.src = (await p.fetchOne(String(uids[0]), { source: true }, { uid: true })).source.toString().slice(0, 6000);
+} finally { lock.release(); }
+""" % json.dumps(subject))
+            if out.get("n"):
+                return out
+            time.sleep(1)
+        return out
+
+    # ----------------------------------------------------------------- BCC
+    section("MAIL-C1: «Скрытая копия» (BCC)")
+    s_bcc = P + "-c1-bcc"
+    to_addr, bcc_addr = "auditml-c1to-%s@%s" % (RUN, DOMAIN), "auditml-c1bcc-%s@%s" % (RUN, DOMAIN)
+    status, body = http("POST", "/emails", {"subject": s_bcc, "body": "<p>bcc test</p>", "to": [to_addr], "bcc": [bcc_addr]})
+    row = sql("SELECT coalesce(bcc, '') FROM email WHERE subject = %s" % q(s_bcc))
+    check("POST /emails with bcc -> 201, the letter keeps its Bcc for the CRM", status == 201 and row and row[0][0] == bcc_addr, (status, body, row))
+    got_bcc, got_to = inbox_of(bcc_addr, s_bcc), inbox_of(to_addr, s_bcc)
+    check("the Bcc recipient gets the letter; the To recipient's copy names no Bcc",
+          got_bcc.get("n") == 1 and got_to.get("n") == 1 and bcc_addr not in (got_to.get("src") or "")
+          and not re.search(r"(?im)^bcc:", got_to.get("src") or ""), (got_bcc.get("n"), got_to.get("n"), (got_to.get("src") or "")[:600]))
+    status, body = http("POST", "/emails", {"subject": P + "-c1-bad-bcc", "body": "x", "to": [to_addr], "bcc": ["not-an-address"]})
+    check("a wrong Bcc address -> 400 naming «Скрытая копия»", status == 400 and "Скрытая копия" in message_of((status, body)), (status, body))
+
+    # ----------------------------------------------------------------- the letters of this part
+    sender = "auditml-c1-%s@%s" % (RUN, DOMAIN)
+    s_th = P + "-c1-thread"
+    mid = {k: "<auditml-c1-%s-%s@%s>" % (k, RUN, DOMAIN) for k in ("a", "b", "c", "d", "pic")}
+    s_doc, s_pic, s_big = P + "-c1-doc", P + "-c1-pic", P + "-c1-bigpic"
+    doc_name = P + "-c1-offer.pdf"
+
+    def letter(m, subject, minutes, extra=()):
+        when = time.strftime("%a, %d %b %Y %H:%M:%S +0000", time.gmtime(time.time() - 3600 + minutes * 60))
+        return "\r\n".join(["From: Client <%s>" % sender, "To: %s" % shared, "Subject: %s" % subject, "Date: %s" % when,
+                             "Message-ID: %s" % m] + list(extra) + ["MIME-Version: 1.0", "Content-Type: text/plain; charset=utf-8", "", "text of " + subject, ""])
+    letters = [
+        letter(mid["a"], s_th, 1),
+        letter(mid["b"], "Re: " + s_th, 2, ["In-Reply-To: %s" % mid["a"], "References: %s" % mid["a"]]),
+        letter(mid["c"], "Re: Re: " + s_th, 3, ["In-Reply-To: %s" % mid["b"], "References: %s %s" % (mid["a"], mid["b"])]),
+        letter(mid["d"], P + "-c1-alone", 4),
+    ]
+    node("""
+await ensureFolders();
+for (const raw of %(letters)s) { step = 'append'; await c.append(F.inbox, raw, []); }
+await smtp({ from: %(sender)s, to: %(shared)s, subject: %(s_doc)s, text: 'the offer is attached',
+  html: '<style>.box{color:#c00}</style><div class="box">the offer is attached</div>',
+  attachments: [{ filename: %(doc)s, content: Buffer.from('AUDITML offer'), contentType: 'application/pdf' }] });
+await smtp({ from: %(sender)s, to: %(shared)s, subject: %(s_pic)s, messageId: %(mpic)s, text: 'logo',
+  html: '<p>logo</p><img src="cid:logo-c1">',
+  attachments: [{ filename: 'logo.png', content: Buffer.alloc(1500, 7), contentType: 'image/png', cid: 'logo-c1' }] });
+await smtp({ from: %(sender)s, to: %(shared)s, subject: %(s_big)s, text: 'photo',
+  html: '<p>photo</p><img src="cid:photo-c1">',
+  attachments: [{ filename: 'photo-c1.png', content: Buffer.alloc(1200 * 1024, 9), contentType: 'image/png', cid: 'photo-c1' }] });
+out.ok = true;
+""" % {"letters": json.dumps(letters), "sender": json.dumps(sender), "shared": json.dumps(shared), "s_doc": json.dumps(s_doc),
+       "s_pic": json.dumps(s_pic), "s_big": json.dumps(s_big), "doc": json.dumps(doc_name), "mpic": json.dumps(mid["pic"])})
+    sync(query="limit=50")
+    ids = {k: scalar("SELECT id FROM email WHERE message_id = %s AND deleted_at IS NULL ORDER BY id LIMIT 1" % q(mid[k])) for k in ("a", "b", "c", "d")}
+    doc_letter, pic_letter = email_row(s_doc), email_row(s_pic)
+    check("fixture letters are synced (a conversation of three, a lone letter, a letter with a file, one with a picture)",
+          all(ids.values()) and doc_letter and pic_letter, (ids, doc_letter, pic_letter))
+
+    # ----------------------------------------------------------------- forward
+    section("MAIL-C1: «Переслать» with the files of the letter")
+    if doc_letter:
+        fwd_to = "auditml-c1fwd-%s@%s" % (RUN, DOMAIN)
+        s_fwd, s_fwd0 = P + "-c1-fwd", P + "-c1-fwd-nofiles"
+        status, body = http("POST", "/emails", {"subject": s_fwd, "body": "<p>please see below</p>", "to": [fwd_to], "forward_of_email_id": doc_letter[0]})
+        sent = email_row(s_fwd)
+        files = [r[0] for r in sql("SELECT f.name FROM file f JOIN email e ON e.id = f.email_id WHERE e.subject = %s" % q(s_fwd))]
+        text = scalar("SELECT body FROM email WHERE subject = %s" % q(s_fwd)) or ""
+        check("POST /emails with forward_of_email_id -> 201: the file of the letter goes along, the letter is under the text",
+              status == 201 and sent and files == [doc_name] and "Пересылаемое сообщение" in text and "the offer is attached" in text and "please see below" in text,
+              (status, body, files, text[:300]))
+        got = inbox_of(fwd_to, s_fwd)
+        check("the recipient gets the forwarded letter with the attachment", got.get("n") == 1 and doc_name in (got.get("src") or ""), (got.get("n"), (got.get("src") or "")[:400]))
+        status, body = http("POST", "/emails", {"subject": s_fwd0, "body": "x", "to": [fwd_to], "forward_of_email_id": doc_letter[0], "forward_file_ids": ""})
+        files = [r[0] for r in sql("SELECT f.name FROM file f JOIN email e ON e.id = f.email_id WHERE e.subject = %s" % q(s_fwd0))]
+        check("forward_file_ids '' (the files taken away in the form) -> the letter goes without them", status == 201 and files == [], (status, body, files))
+        status, body = http("POST", "/emails", {"subject": P + "-c1-fwd-bad", "body": "x", "to": [fwd_to], "forward_of_email_id": doc_letter[0], "forward_file_ids": "999999999"})
+        check("a file id that is not the letter's -> 400", status == 400, (status, body))
+        status, body = http("POST", "/emails", {"subject": P + "-c1-fwd-404", "body": "x", "to": [fwd_to], "forward_of_email_id": "999999999"})
+        check("forwarding a letter that is not there -> 404", status == 404, (status, body))
+
+    # ----------------------------------------------------------------- drafts
+    section("MAIL-C1: «Черновики» with files")
+    s_draft = P + "-c1-draft"
+    draft_to = "auditml-c1draft-%s@%s" % (RUN, DOMAIN)
+    status, body = multipart("/emails/drafts", [("to[]", draft_to), ("subject", s_draft), ("body", "<p>half written</p>")],
+                             [("files", P + "-c1-one.txt", b"AUDITML one", "text/plain")])
+    draft = body if isinstance(body, dict) else {}
+    check("POST /emails/drafts (multipart, a file) -> 200, a draft with its file", status == 200 and draft.get("id") and len(draft.get("files") or []) == 1
+          and draft.get("status") == "draft", (status, body))
+    did = draft.get("id")
+    if did:
+        status, body = multipart("/emails/drafts", [("id", did), ("to[]", draft_to), ("subject", s_draft), ("body", "<p>written</p>")],
+                                 [("files", P + "-c1-two.txt", b"AUDITML two", "text/plain")])
+        files = (body or {}).get("files") or [] if isinstance(body, dict) else []
+        check("saving again with id: the text is replaced, the new file is added to the saved one", status == 200 and len(files) == 2
+              and scalar("SELECT body FROM email_draft WHERE id = %s" % did) == "<p>written</p>", (status, body))
+        status, listed = http("GET", "/emails/drafts")
+        check("GET /emails/drafts lists it", status == 200 and any(d.get("id") == did for d in (listed or [])), (status, listed))
+        status, body = http("GET", "/emails/drafts/%s" % did, token=agent_b["token"])
+        status2, listed = http("GET", "/emails/drafts", token=agent_b["token"])
+        check("a colleague does not see it: GET /emails/drafts/:id -> 404, not in their list",
+              status == 404 and status2 == 200 and not any(d.get("id") == did for d in (listed or [])), (status, status2))
+        one = next((f for f in files if f.get("name", "").endswith("one.txt")), {})
+        status, body = http("DELETE", "/emails/drafts/%s/files/%s" % (did, one.get("id")))
+        check("DELETE /emails/drafts/:id/files/:fileId takes one file away", status == 200 and len((body or {}).get("files") or []) == 1, (status, body))
+        status, body = multipart("/emails", [("to[]", draft_to), ("subject", s_draft), ("body", "<p>written</p>"), ("draft_id", did)],
+                                 [("files", P + "-c1-three.txt", b"AUDITML three", "text/plain")])
+        names = sorted(r[0] for r in sql("SELECT f.name FROM file f JOIN email e ON e.id = f.email_id WHERE e.subject = %s" % q(s_draft)))
+        check("sending with draft_id -> 201: the draft's file and the new one go, the draft is gone",
+              status == 201 and names == sorted([P + "-c1-two.txt", P + "-c1-three.txt"]) and count("SELECT count(*) FROM email_draft WHERE id = %s" % did) == 0,
+              (status, body, names))
+
+    # ----------------------------------------------------------------- send later
+    section("MAIL-C1: «Отправить позже»")
+    s_later, s_cancel, s_now = P + "-c1-later", P + "-c1-cancel", P + "-c1-now"
+    later_to = "auditml-c1later-%s@%s" % (RUN, DOMAIN)
+    iso = lambda seconds: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + seconds))
+    status, body = http("POST", "/emails", {"subject": s_later, "body": "<p>later</p>", "to": [later_to], "send_at": iso(600)})
+    planned = (body or {}).get("draft") or {} if isinstance(body, dict) else {}
+    check("send_at in 10 minutes -> 201 {scheduled: true}, kept in «Черновики», not sent yet",
+          status == 201 and body.get("scheduled") is True and planned.get("status") == "scheduled" and email_row(s_later) is None, (status, body))
+    status, body = http("POST", "/emails", {"subject": s_cancel, "body": "x", "to": [later_to], "send_at": iso(600)})
+    cancel_id = ((body or {}).get("draft") or {}).get("id") if isinstance(body, dict) else None
+    status2, _ = http("DELETE", "/emails/drafts/%s" % cancel_id)
+    check("a planned letter is cancelled by deleting it", status == 201 and status2 == 200 and count("SELECT count(*) FROM email_draft WHERE subject = %s" % q(s_cancel)) == 0, (status, status2))
+    status, body = http("POST", "/emails", {"subject": s_now, "body": "x", "to": [later_to], "send_at": iso(5)})
+    check("send_at within half a minute -> sent at once", status == 201 and isinstance(body, dict) and body.get("id") and email_row(s_now), (status, body))
+    status, body = http("POST", "/emails", {"subject": P + "-c1-far", "body": "x", "to": [later_to], "send_at": iso(400 * 86400)})
+    check("send_at more than a year ahead -> 400", status == 400, (status, body))
+    if planned.get("id"):
+        # its time has come (the outbox looks every MAIL_SCHEDULE_INTERVAL_SEC, 60 by default)
+        sql("UPDATE email_draft SET send_at = now() - interval '1 second' WHERE id = %s" % planned["id"])
+        deadline = time.time() + 150
+        while time.time() < deadline and not email_row(s_later):
+            time.sleep(5)
+        row = email_row(s_later)
+        check("when its time comes the letter is sent by itself and leaves «Черновики»",
+              row and row[5] == "t" and count("SELECT count(*) FROM email_draft WHERE id = %s" % planned["id"]) == 0,
+              (row, sql("SELECT status, coalesce(error, '') FROM email_draft WHERE id = %s" % planned["id"])))
+
+    # ----------------------------------------------------------------- the conversation
+    section("MAIL-C1: the conversation of a letter")
+    if all(ids.values()):
+        status, chain = http("GET", "/emails/%s/thread" % ids["a"])
+        got = [str(e.get("id")) for e in (chain or [])] if isinstance(chain, list) else chain
+        check("GET /emails/:id/thread -> the three letters linked by In-Reply-To / References, oldest first",
+              status == 200 and got == [ids["a"], ids["b"], ids["c"]], (status, got, ids))
+        status, chain = http("GET", "/emails/%s/thread" % ids["c"])
+        check("the same conversation from its last letter", status == 200 and isinstance(chain, list) and len(chain) == 3, (status, chain))
+        status, chain = http("GET", "/emails/%s/thread" % ids["d"])
+        check("a letter of no conversation -> []", status == 200 and chain == [], (status, chain))
+        status, chain = http("GET", "/emails/%s/thread" % ids["c"])
+        check("the conversation brings the HTML of each letter (the page shows them all with their design)",
+              status == 200 and isinstance(chain, list) and len(chain) == 3 and all("html" in e for e in chain), (status, str(chain)[:300]))
+
+        # the list by conversations («Группировать письма одной темы»)
+        only_c1 = "&subject=" + P + "-c1"
+        status, page = http("GET", "/emails?threads=true&outgoing=false&is_spam=false&limit=100&sort[sent_at]=-1" + only_c1)
+        rows = (page or {}).get("data", []) if isinstance(page, dict) else []
+        mine = [r for r in rows if str(r.get("id")) in (ids["a"], ids["b"], ids["c"])]
+        check("GET /emails?threads=true: the three letters of a conversation are one row, its newest letter, with thread_count 3 and their ids",
+              status == 200 and len(mine) == 1 and str(mine[0].get("id")) == ids["c"] and mine[0].get("thread_count") == 3
+              and sorted(str(i) for i in (mine[0].get("thread_ids") or [])) == sorted([ids["a"], ids["b"], ids["c"]]),
+              (status, [(r.get("id"), r.get("thread_count"), r.get("thread_ids")) for r in mine]))
+        alone = [r for r in rows if str(r.get("id")) == ids["d"]]
+        check("a letter of no conversation stays its own row (thread_count 1)", len(alone) == 1 and alone[0].get("thread_count") == 1,
+              [(r.get("id"), r.get("thread_count")) for r in alone])
+        status2, flat = http("GET", "/emails?outgoing=false&is_spam=false&limit=100&sort[sent_at]=-1" + only_c1)
+        flat_ids = ids_of(flat)
+        check("without threads=true the list is letter by letter as before (no thread_count)",
+              status2 == 200 and all(int(ids[k]) in flat_ids for k in ("a", "b", "c"))
+              and all("thread_count" not in e for e in (flat or {}).get("data", [])), status2)
+        check("the count of the grouped list is the number of conversations (one page per 100 rows)",
+              isinstance(page, dict) and page.get("count", 0) >= len(rows) and page.get("count", 0) <= (flat or {}).get("count", 0),
+              (page.get("count") if isinstance(page, dict) else page, (flat or {}).get("count")))
+        sql("DELETE FROM email_read WHERE email_id IN (%s, %s)" % (ids["a"], ids["b"]))
+        status, page = http("GET", "/emails?threads=true&outgoing=false&is_spam=false&limit=100&sort[sent_at]=-1" + only_c1)
+        row = next((r for r in (page or {}).get("data", []) if str(r.get("id")) == ids["c"]), None)
+        check("a conversation is unread while one of its letters is (read: false, thread_unread)",
+              row is not None and row.get("read") is False and row.get("thread_unread") is True, row and {k: row.get(k) for k in ("read", "thread_unread")})
+        status, _ = http("GET", "/emails?threads=true&limit=100", token=agent_b["token"])
+        status3, bad = http("GET", "/emails?threads=maybe&limit=5")
+        check("the grouped list for an agent answers (their own letters only); threads=maybe -> 400", status == 200 and status3 == 400, (status, status3))
+
+    # ----------------------------------------------------------------- archive
+    section("MAIL-C1: «Архив»")
+    if ids.get("d"):
+        d = ids["d"]
+        status, _ = http("PATCH", "/emails/%s/archive" % d, {})
+        row = sql("SELECT archived, from_mailbox FROM email WHERE id = %s" % d)
+        out = node("out.archive = await byMessageId(%s, %s); out.inbox = await byMessageId(F.inbox, %s);" % (json.dumps(archive), json.dumps(mid["d"]), json.dumps(mid["d"])))
+        check("PATCH /emails/:id/archive -> the letter is archived and moved to the Archive folder of the mail server",
+              status == 200 and row and row[0] == ["t", archive] and len(out.get("archive") or []) == 1 and not out.get("inbox"), (status, row, out))
+        status, page = http("GET", "/emails?outgoing=false&is_spam=false&limit=100")
+        status2, arch = http("GET", "/emails?archived=true&limit=100")
+        check("it leaves «Входящие» and is listed in «Архив»", status == 200 and int(d) not in ids_of(page) and status2 == 200 and int(d) in ids_of(arch),
+              (status, status2))
+        sync(query="limit=50")
+        check("a sync does not bring it back or copy it twice", count("SELECT count(*) FROM email WHERE message_id = %s AND deleted_at IS NULL" % q(mid["d"])) == 1
+              and scalar("SELECT archived FROM email WHERE id = %s" % d) == "t")
+        status, _ = http("PATCH", "/emails/%s/unarchive" % d, {})
+        row = sql("SELECT archived, from_mailbox FROM email WHERE id = %s" % d)
+        out = node("out.inbox = await byMessageId(F.inbox, %s);" % json.dumps(mid["d"]))
+        sync(query="limit=50")
+        check("PATCH /emails/:id/unarchive -> back in «Входящие» and in INBOX, one copy after a sync",
+              status == 200 and row and row[0] == ["f", "INBOX"] and len(out.get("inbox") or []) == 1
+              and count("SELECT count(*) FROM email WHERE message_id = %s AND deleted_at IS NULL" % q(mid["d"])) == 1, (status, row, out))
+
+    # ----------------------------------------------------------------- own folders
+    section("MAIL-C1: «Мои папки»")
+    status, folder = http("POST", "/emails/folders", {"name": P + "-c1-folder"})
+    fid = folder.get("id") if isinstance(folder, dict) else None
+    status2, body = http("POST", "/emails/folders", {"name": (P + "-c1-folder").lower()})
+    check("POST /emails/folders -> 201; the same name again -> 400", status == 201 and fid and status2 == 400, (status, folder, status2, body))
+    if fid and ids.get("a") and ids.get("d"):
+        status, body = http("POST", "/emails/folders/%s/letters" % fid, {"ids": [int(ids["a"]), int(ids["d"])]})
+        status2, body2 = http("POST", "/emails/folders/%s/letters" % fid, {"ids": [int(ids["a"])]})
+        check("putting letters in: {added: 2}; again: {added: 0}", status == 200 and (body or {}).get("added") == 2 and (body2 or {}).get("added") == 0, (body, body2))
+        status, page = http("GET", "/emails?folder_id=%s&limit=50" % fid)
+        status2, one = http("GET", "/emails/%s" % ids["a"])
+        status3, folders = http("GET", "/emails/folders")
+        mine = next((f for f in (folders or []) if f.get("id") == fid), {}) if isinstance(folders, list) else {}
+        check("the folder lists its letters, the letter names its folder, the list counts them",
+              ids_of(page) == {int(ids["a"]), int(ids["d"])} and any(f.get("id") == fid for f in (one or {}).get("folders") or []) and mine.get("count") == 2,
+              (ids_of(page), (one or {}).get("folders"), mine))
+        status, theirs = http("GET", "/emails/folders", token=agent_b["token"])
+        status2, _ = http("POST", "/emails/folders/%s/letters" % fid, {"ids": [int(ids["a"])]}, token=agent_b["token"])
+        status3, page = http("GET", "/emails?folder_id=%s&limit=50" % fid, token=agent_b["token"])
+        check("a colleague does not see it and cannot put letters in (404), their list of it is empty",
+              status == 200 and not any(f.get("id") == fid for f in (theirs or [])) and status2 == 404 and ids_of(page) == set(), (status, status2, status3))
+        status, body = http("POST", "/emails/folders/%s/letters/remove" % fid, {"ids": [int(ids["d"])]})
+        check("taking a letter out: {removed: 1}", status == 200 and (body or {}).get("removed") == 1, (status, body))
+        status, body = http("PATCH", "/emails/folders/%s" % fid, {"name": P + "-c1-renamed"})
+        status2, _ = http("DELETE", "/emails/folders/%s" % fid)
+        check("rename -> 200; delete -> 200, its letters stay", status == 200 and status2 == 200
+              and count("SELECT count(*) FROM mail_folder WHERE id = %s" % fid) == 0
+              and count("SELECT count(*) FROM email WHERE id = %s AND deleted_at IS NULL" % ids["a"]) == 1, (status, body, status2))
+
+    # ----------------------------------------------------------------- pictures
+    section("MAIL-C1: the pictures of a letter (cid:)")
+    if pic_letter:
+        html = scalar("SELECT coalesce(html, '') FROM email WHERE id = %s" % pic_letter[0]) or ""
+        check("a small picture of a letter is in its HTML (data:), shown without asking the mail server",
+              "data:image/png;base64," in html and "cid:logo-c1" not in html, html[:200])
+    big = email_row(s_big)
+    if big:
+        html = scalar("SELECT coalesce(html, '') FROM email WHERE id = %s" % big[0]) or ""
+        status, images = http("GET", "/emails/%s/inline" % big[0])
+        check("a letter too big with its photo keeps a cid: link (not an empty picture); GET /emails/:id/inline gives the photo as a data: URL",
+              'src="cid:photo-c1"' in html and len(html) < 100000 and status == 200 and isinstance(images, dict)
+              and str(images.get("photo-c1", "")).startswith("data:image/png;base64,"), (len(html), html[:200], status, str(images)[:200]))
+    if ids.get("d"):
+        status, images = http("GET", "/emails/%s/inline" % ids["d"])
+        check("a letter without cid: pictures -> {}", status == 200 and images == {}, (status, images))
+
+    # ----------------------------------------------------------------- client
+    section("MAIL-C1: the client")
+    body_vue = read_file(CLIENT, os.path.join("components", "mail", "MailBody.vue"))
+    doc_ts = read_file(CLIENT, os.path.join("utils", "letterDocument.ts"))
+    single = read_file(CLIENT, os.path.join("pages", "mails", "index", "[id].vue"))
+    new = read_file(CLIENT, os.path.join("pages", "mails", "new.vue"))
+    page = read_file(CLIENT, os.path.join("pages", "mails", "index.vue"))
+    editor = read_file(CLIENT, os.path.join("components", "common", "Editor.vue"))
+    check("a letter is shown in a sandboxed frame without scripts, its pictures from the internet held back by a CSP",
+          'sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox"' in body_vue and "allow-scripts" not in body_vue
+          and "img-src data:" in doc_ts and "Показать картинки" in body_vue and "'script'" in doc_ts and "noopener" in doc_ts)
+    check("the letter page: no borders forced on every table cell; forward, archive, folder, print, the conversation, BCC, drafts, send later",
+          ".mail-html td" not in single and "compose.open({ forward:" in single and "toggleArchive" in single and "toggleFolder" in single
+          and "printLetter(" in single and "'thread'" in single and 'name="bcc[]"' in single
+          and "useMailDraft" in single and "ScheduleSend" in single)
+    check("the new letter: BCC, forward with its files, a draft opened again, send later",
+          "'bcc'" in new and "forward_of_email_id" in new and "forward_file_ids" in new and "loadDraft" in new and "send_at" in new)
+    check("the list: «Черновики», «Архив», «Мои папки» and the bulk actions for them",
+          "Черновики" in page and "query.archived = true" in page and "query.folder_id" in page and "setArchived" in page and "onBulkFolder" in page)
+    check("the editor has a visible «Прикрепить файл» button and takes dropped files", "Прикрепить файл" in editor and "@drop.prevent" in editor)
+    letter_vue = read_file(CLIENT, os.path.join("components", "mail", "ConversationLetter.vue"))
+    check("the letter page as a mail service shows a conversation: the letter with its files over the text, «Вся переписка» under it, «Ответить всем», the arrows",
+          "<ConversationLetter" in single and "Вся переписка" in single and "Вся переписка" in letter_vue and "openReplyAll" in single
+          and "emits('navigate', -1)" in single and "и ещё" in letter_vue and "isSmallImage" in letter_vue and "Написать ответ" in single)
+    check("the list: «Группировать письма одной темы» (threads=true, kept in the browser), the counter, day separators, Esc and Ctrl + ← / →",
+          "query.threads = true" in page and "crm-mail-threads" in page and "thread_count" in page and "dayGroup(" in page
+          and "Вчера" in page and "onLetterKey" in page and "idsOf(selectedEmails.value)" in page)
+
+    # ----------------------------------------------------------------- MAIL-U1: search
+    section("MAIL-U1: «Поиск» (sender, subject, text, recipients, file names)")
+    base = "/emails?outgoing=false&is_spam=false&limit=100&sort[sent_at]=-1"
+    if all(ids.get(k) for k in ("a", "b", "c")):
+        status, page = http("GET", base + "&search=" + P + "-c1-thread")
+        found = ids_of(page)
+        check("search=<a word of the subject> finds the three letters of the conversation",
+              status == 200 and {int(ids[k]) for k in ("a", "b", "c")} <= found, (status, found))
+        status, page = http("GET", base + "&search=" + urllib.parse.quote("text of " + P + "-c1-alone"))
+        check("every word must be there: «text of …-alone» finds the lone letter by its text, not the others",
+              status == 200 and int(ids["d"]) in ids_of(page) and int(ids["a"]) not in ids_of(page), (status, ids_of(page)))
+        status, page = http("GET", base + "&search=" + urllib.parse.quote("auditml-c1-%s" % RUN))
+        check("search by the sender's address", status == 200 and int(ids["a"]) in ids_of(page), (status, ids_of(page)))
+    if doc_letter:
+        status, page = http("GET", base + "&search=" + urllib.parse.quote(doc_name))
+        check("search by the name of an attached file", status == 200 and int(doc_letter[0]) in ids_of(page), (status, ids_of(page)))
+    status, page = http("GET", base + "&search=" + urllib.parse.quote("100%_\\" + P + "-nothing"))
+    status2, _ = http("GET", base + "&search=" + "x" * 201)
+    check("%, _ and \\ are searched as they are (200, nothing found); more than 200 letters -> 400",
+          status == 200 and ids_of(page) == set() and status2 == 400, (status, page if status != 200 else "", status2))
+    status, page = http("GET", "/emails?threads=true&outgoing=false&is_spam=false&limit=100&search=" + P + "-c1-thread")
+    rows = (page or {}).get("data", []) if isinstance(page, dict) else []
+    check("search with threads=true: the conversation is one row", status == 200 and len(rows) == 1 and rows[0].get("thread_count") == 3,
+          (status, [(r.get("id"), r.get("thread_count")) for r in rows]))
+
+    # ----------------------------------------------------------------- MAIL-U1: «Отметить все прочитанными», the numbers
+    section("MAIL-U1: the numbers of the folders, «Отметить все прочитанными»")
+    status, before = http("GET", "/emails/counters")
+    check("GET /emails/counters -> {inbox, spam, flagged, responsible}",
+          status == 200 and isinstance(before, dict) and all(isinstance(before.get(k), int) for k in ("inbox", "spam", "flagged", "responsible")), (status, before))
+    if all(ids.get(k) for k in ("a", "b", "c")):
+        sql("DELETE FROM email_read WHERE email_id IN (%s, %s, %s) AND user_id = %d" % (ids["a"], ids["b"], ids["c"], admin_id))
+        status, mid_count = http("GET", "/emails/counters")
+        status, body = http("PATCH", "/emails/read-all?outgoing=false&is_spam=false&subject=" + P + "-c1-thread", {})
+        read_now = count("SELECT count(*) FROM email_read WHERE user_id = %d AND email_id IN (%s, %s, %s)" % (admin_id, ids["a"], ids["b"], ids["c"]))
+        status2, after = http("GET", "/emails/counters")
+        check("PATCH /emails/read-all with the filters of the list -> {read: 3}, the letters are read, «Входящие» counts 3 fewer",
+              status == 200 and (body or {}).get("read") == 3 and read_now == 3 and (mid_count or {}).get("inbox", 0) - (after or {}).get("inbox", 0) == 3,
+              (status, body, read_now, (mid_count or {}).get("inbox"), (after or {}).get("inbox")))
+        status, body = http("PATCH", "/emails/read-all?outgoing=false&is_spam=false&subject=" + P + "-c1-thread", {})
+        check("… again: {read: 0}", status == 200 and (body or {}).get("read") == 0, (status, body))
+
+    # ----------------------------------------------------------------- MAIL-U1: the flag
+    section("MAIL-U1: «Отметить флажком» (each user's own)")
+    if ids.get("a"):
+        a = int(ids["a"])
+        status, before = http("GET", "/emails/counters")
+        status, body = http("PATCH", "/emails/flag", {"ids": [a], "flagged": True})
+        status2, one = http("GET", "/emails/%d" % a)
+        status3, page = http("GET", "/emails?flagged=true&limit=100")
+        status4, after = http("GET", "/emails/counters")
+        check("PATCH /emails/flag -> the letter is flagged, in «Отмеченные» (flagged=true), counted",
+              status == 200 and (one or {}).get("flagged") is True and a in ids_of(page)
+              and (after or {}).get("flagged", 0) == (before or {}).get("flagged", 0) + 1, (status, body, (one or {}).get("flagged"), ids_of(page), before, after))
+        status, page = http("GET", "/emails?threads=true&outgoing=false&is_spam=false&limit=100&subject=" + P + "-c1-thread")
+        row = next((r for r in (page or {}).get("data", []) if r.get("thread_ids") and a in [int(i) for i in r["thread_ids"]]), None)
+        status5, page2 = http("GET", "/emails?flagged=true&limit=100", token=agent_b["token"])
+        status6, _ = http("PATCH", "/emails/flag", {"ids": [a], "flagged": True}, token=agent_b["token"])
+        check("a colleague does not see the flag; a letter they may not read -> 403",
+              a not in ids_of(page2) and status6 == 403, (ids_of(page2), status6))
+        status, _ = http("PATCH", "/emails/flag", {"ids": [a], "flagged": False})
+        status2, page = http("GET", "/emails?flagged=true&limit=100")
+        check("flagged: false takes it away", status == 200 and a not in ids_of(page), (status, ids_of(page)))
+        status, _ = http("PATCH", "/emails/flag", {"ids": [a], "flagged": "yes"})
+        status2, _ = http("GET", "/emails?flagged=maybe&limit=5")
+        check("a flag that is not true/false -> 400", status == 400 and status2 == 400, (status, status2))
+
+    # ----------------------------------------------------------------- MAIL-U1: the responsible
+    section("MAIL-U1: «Ответственный» (the staff member sees the letter)")
+    if all(ids.get(k) for k in ("a", "b", "c")):
+        three = [int(ids[k]) for k in ("a", "b", "c")]
+        status0, _ = http("GET", "/emails/%d" % three[0], token=agent_b["token"])
+        status, body = http("PATCH", "/emails/responsible", {"ids": three, "user_id": agent_b["id"]})
+        status2, one = http("GET", "/emails/%d" % three[0], token=agent_b["token"])
+        status3, page = http("GET", "/emails?responsible=me&limit=100", token=agent_b["token"])
+        status4, counters = http("GET", "/emails/counters", token=agent_b["token"])
+        check("PATCH /emails/responsible -> {responsible}; the agent opens the letter (was 403) and has it in «Назначенные мне», counted",
+              status0 == 403 and status == 200 and ((body or {}).get("responsible") or {}).get("id") == agent_b["id"] and status2 == 200
+              and set(three) <= ids_of(page) and (counters or {}).get("responsible", 0) >= 3,
+              (status0, status, body, status2, ids_of(page), counters))
+        status, one = http("GET", "/emails/%d" % three[0])
+        check("the letter names its responsible for everybody", ((one or {}).get("responsible") or {}).get("id") == agent_b["id"], (one or {}).get("responsible"))
+        status, _ = http("PATCH", "/emails/responsible", {"ids": three, "user_id": x["contact_id"]})
+        status2, _ = http("PATCH", "/emails/responsible", {"ids": three, "user_id": 0})
+        check("a client as the responsible -> 400; user_id 0 -> 400", status == 400 and status2 == 400, (status, status2))
+        status, staff_list = http("GET", "/emails/staff")
+        check("GET /emails/staff: the staff, no clients",
+              status == 200 and isinstance(staff_list, list) and any(p.get("id") == agent_b["id"] for p in staff_list)
+              and not any(p.get("id") == x["contact_id"] for p in staff_list), (status, str(staff_list)[:200]))
+        status, body = http("PATCH", "/emails/responsible", {"ids": three, "user_id": None})
+        status2, _ = http("GET", "/emails/%d" % three[0], token=agent_b["token"])
+        check("user_id null takes it away: the agent no longer opens the letter", status == 200 and (body or {}).get("responsible") is None and status2 == 403,
+              (status, body, status2))
+
+    # ----------------------------------------------------------------- MAIL-U1: remind
+    section("MAIL-U1: «Напомнить, если не ответят» -> a task")
+    now_row = email_row(s_now)
+    if now_row and ids.get("a"):
+        now_id = int(now_row[0])
+        status, body = http("PATCH", "/emails/%d/remind" % now_id, {"days": 2})
+        status2, one = http("GET", "/emails/%d" % now_id)
+        status3, _ = http("PATCH", "/emails/%s/remind" % ids["a"], {"days": 2})
+        status4, _ = http("PATCH", "/emails/%d/remind" % now_id, {"days": 31})
+        check("PATCH /emails/:id/remind {days: 2} on a letter we sent -> remind_at in two days; on an incoming letter -> 400; 31 days -> 400",
+              status == 200 and (body or {}).get("remind_at") and (one or {}).get("remind_at")
+              and count("SELECT count(*) FROM email WHERE id = %d AND remind_at BETWEEN now() + interval '47 hours' AND now() + interval '49 hours' AND remind_by_id = %d" % (now_id, admin_id)) == 1
+              and status3 == 400 and status4 == 400, (status, body, status3, status4))
+        status, one = http("GET", "/emails/%d" % now_id, token=agent_b["token"])
+        check("… the reminder is the user's own: a colleague may not set one (403)", status == 403, status)
+        # a letter sent with «напомнить через день», then answered by the client
+        s_ans = P + "-u1-answered"
+        status, body = http("POST", "/emails", {"subject": s_ans, "body": "<p>answer me</p>", "to": [later_to], "remind_days": "1"})
+        ans = email_row(s_ans)
+        check("POST /emails with remind_days=1 -> the letter has remind_at in a day by its sender",
+              status == 201 and ans and count("SELECT count(*) FROM email WHERE id = %s AND remind_at BETWEEN now() + interval '23 hours' AND now() + interval '25 hours' AND remind_by_id = %d" % (ans[0], admin_id)) == 1,
+              (status, body, ans))
+        if ans and ans[2]:
+            reply = "\r\n".join(["From: Client <%s>" % later_to, "To: %s" % shared, "Subject: Re: %s" % s_ans,
+                                 "Date: %s" % time.strftime("%a, %d %b %Y %H:%M:%S +0000", time.gmtime(time.time() + 60)),
+                                 "Message-ID: <auditml-u1-reply-%s@%s>" % (RUN, DOMAIN), "In-Reply-To: %s" % ans[2], "References: %s" % ans[2],
+                                 "MIME-Version: 1.0", "Content-Type: text/plain; charset=utf-8", "", "thanks", ""])
+            node("await ensureFolders(); await c.append(F.inbox, %s, []); out.ok = true;" % json.dumps(reply))
+            sync(query="limit=20")
+            sql("UPDATE email SET remind_at = now() - interval '1 second', remind_by_id = %d WHERE id IN (%d, %s)" % (admin_id, now_id, ans[0]))
+            deadline = time.time() + 90  # the runner looks every MAIL_REMIND_INTERVAL_SEC (15 on the stand)
+            while time.time() < deadline and count("SELECT count(*) FROM email WHERE id IN (%d, %s) AND remind_at IS NOT NULL" % (now_id, ans[0])):
+                time.sleep(3)
+            time.sleep(2)
+            no_answer = count("SELECT count(*) FROM task WHERE label LIKE %s AND agent_id = %d" % (q("Нет ответа на письмо «" + s_now + "»%"), admin_id))
+            answered = count("SELECT count(*) FROM task WHERE label LIKE %s" % q("%" + s_ans + "%"))
+            check("when its time comes: a task «Нет ответа на письмо …» for the letter not answered, none for the answered one, both reminders done",
+                  no_answer == 1 and answered == 0 and count("SELECT count(*) FROM email WHERE id IN (%d, %s) AND remind_at IS NOT NULL" % (now_id, ans[0])) == 0,
+                  (no_answer, answered, sql("SELECT id, remind_at FROM email WHERE id IN (%d, %s)" % (now_id, ans[0]))))
+        status, body = http("PATCH", "/emails/%d/remind" % now_id, {"days": None})
+        check("days: null -> no reminder", status == 200 and (body or {}).get("remind_at") is None
+              and count("SELECT count(*) FROM email WHERE id = %d AND remind_at IS NULL" % now_id) == 1, (status, body))
+
+    # ----------------------------------------------------------------- MAIL-U1: undo
+    section("MAIL-U1: «Отменить отправку» (the letter waits a few seconds)")
+    s_undo, s_quick = P + "-u1-undo", P + "-u1-quick"
+    status, body = http("POST", "/emails", {"subject": s_undo, "body": "<p>wait</p>", "to": [later_to], "undo_seconds": "20"})
+    draft = ((body or {}).get("draft") or {}) if isinstance(body, dict) else {}
+    check("POST /emails with undo_seconds=20 -> {scheduled: true}, not sent yet",
+          status == 201 and body.get("scheduled") is True and draft.get("status") == "scheduled" and email_row(s_undo) is None, (status, body))
+    if draft.get("id"):
+        status, _ = http("POST", "/emails/drafts/%s/cancel" % draft["id"], {}, token=agent_b["token"])
+        status2, back = http("POST", "/emails/drafts/%s/cancel" % draft["id"], {})
+        check("POST /emails/drafts/:id/cancel: another user -> 400; the sender -> 200, the letter is a draft again (no time to go)",
+              status == 400 and status2 in (200, 201) and (back or {}).get("status") == "draft" and not (back or {}).get("send_at")
+              and sql("SELECT status, coalesce(send_at::text, '') FROM email_draft WHERE id = %s" % draft["id"]) == [["draft", ""]], (status, status2, back))
+        time.sleep(1)
+        check("… and it is not sent", email_row(s_undo) is None, email_row(s_undo))
+    status, body = http("POST", "/emails", {"subject": s_quick, "body": "<p>go</p>", "to": [later_to], "undo_seconds": "3"})
+    quick = ((body or {}).get("draft") or {}).get("id") if isinstance(body, dict) else None
+    started = time.time()
+    while time.time() - started < 40 and not email_row(s_quick):
+        time.sleep(1)
+    took = time.time() - started
+    check("undo_seconds=3 not cancelled -> sent by itself within seconds (not at the next minute's round), the draft is gone",
+          status == 201 and email_row(s_quick) and took < 25 and count("SELECT count(*) FROM email_draft WHERE id = %s" % (quick or 0)) == 0,
+          (status, round(took, 1), email_row(s_quick)))
+    if quick:
+        status, body = http("POST", "/emails/drafts/%s/cancel" % quick, {})
+        check("cancelling a letter already sent -> 400 «Письмо уже отправлено»", status == 400, (status, body))
+    status, _ = http("POST", "/emails", {"subject": P + "-u1-badundo", "body": "x", "to": [later_to], "undo_seconds": "soon"})
+    check("undo_seconds that is not a number -> 400", status == 400, status)
+
+    # ----------------------------------------------------------------- MAIL-U1: the client
+    section("MAIL-U1: the client")
+    page = read_file(CLIENT, os.path.join("pages", "mails", "index.vue"))
+    single = read_file(CLIENT, os.path.join("pages", "mails", "index", "[id].vue"))
+    new = read_file(CLIENT, os.path.join("pages", "mails", "new.vue"))
+    undo_vue = read_file(CLIENT, os.path.join("components", "mail", "UndoSendBar.vue"))
+    app_vue = read_file(CLIENT, "app.vue")
+    undo_ts = read_file(CLIENT, os.path.join("composables", "useUndoSend.ts"))
+    remind_vue = read_file(CLIENT, os.path.join("components", "mail", "RemindSelect.vue"))
+    check("the list: folders in a column with their numbers, «Написать письмо» over them, «Отмеченные», «Назначенные мне»",
+          "systemFolders" in page and "<aside" in page and "Написать письмо" in page and '"counters"' in page
+          and "Отмеченные" in page and "Назначенные мне" in page and 'query.responsible = "me"' in page and "query.flagged = true" in page)
+    check("the list: «Поиск» always on screen (search=) through the whole folder (not only «От клиентов»), the filters «От кого» / «Тема» sent at last",
+          "query.search" in page and 'role="search"' in page and "query.from = filters.from" in page and "query.subject = filters.subject" in page
+          and 'clientTab.value !== "all" && !search.value.trim()' in page and "Ничего не найдено" in page)
+    check("the phone: no max-* variants (not built by this Tailwind setup), the reply form hidden under the bar of actions",
+          not any(v in text for v in ("max-sm:", "max-md:", "max-lg:") for text in (page, single)) and "'hidden md:block'" in single)
+    check("the list: «Выделить все», «Отметить все прочитанными», the flag in a row and for the chosen, «Ответственный…»",
+          "Выделить все" in page and "read-all?" in page and "toggleFlag(email)" in page and "bulkFlag(" in page and "onBulkResponsible" in page)
+    check("the list: the new letter in a window over it, «Отменить отправку», keys N and /",
+          "<NewLetter" in page and "embedded" in page and "<UndoSendBar" in app_vue and '"KeyN"' in page and "searchRef.value?.focus()" in page)
+    check("the letter: the toolbar in a mail service's order (Удалить, В архив, В папку, Спам | Ответить, Ответить всем, Переслать), the flag, the responsible, the reminder",
+          single.index("Удалить (Delete)") < single.index("В архив (E)") < single.index('title="В папку"') < single.index('title="Это спам"')
+          < single.index("Ответить (R)") < single.index("Ответить всем (Shift + R)") < single.index("Переслать (F)")
+          and "toggleFlag" in single and "setResponsible" in single and "setRemind" in single)
+    check("the letter: quick replies, keys R / Shift+R / F / I / E / Delete, a bar of actions at the bottom of a phone, «Переслать» in the window",
+          "QUICK_REPLIES" in single and "KeyR" in single and "KeyF" in single and "KeyI" in single and "md:hidden" in single
+          and "compose.open({ forward:" in single)
+    check("sending waits UNDO_SECONDS with «Отменить» (the letter page and the new letter); «Напомнить, если не ответят» beside «Отправить»",
+          "undo_seconds" in single and "undo_seconds" in new and "undo.started(" in single and "undo.started(" in new
+          and "<RemindSelect" in single and "<RemindSelect" in new and "remind_days" in new
+          and "/cancel" in undo_ts and "cancel()" in undo_vue and "Отменить" in undo_vue and "Напомнить, если не ответят" in remind_vue)
+
+    # the Archive folder of the stand holds nothing of this run
+    node("""
+const have = new Set((await c.list()).map((m) => m.path));
+if (have.has(%s)) {
+  const lock = await c.getMailboxLock(%s);
+  try { const uids = await c.search({ subject: 'AUDITML-' }, { uid: true }); if (uids && uids.length) await c.messageDelete(uids, { uid: true }); }
+  finally { lock.release(); }
+}
+out.ok = true;
+""" % (json.dumps(archive), json.dumps(archive)))
 
 
 def wave_1b(x):

@@ -5,7 +5,7 @@ import {
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { ImapFlow } from 'imapflow';
-import { DataSource, Repository } from 'typeorm';
+import { DataSource, Repository, SelectQueryBuilder } from 'typeorm';
 import { Access } from '../auth/access';
 import { AuthGuard, AuthUser } from '../auth/auth.guard';
 import { PaginationResponseDto } from '../helper/dto/pagination.dto';
@@ -17,8 +17,8 @@ import { SearchEmailDto } from './dto/search.email.dto';
 import { Email } from './email.entity';
 import { EmailTo } from './email_to.entity';
 import { EmailTransporter } from './email.transporter.entity';
-import { MailConnectionService, SHARED_ACCOUNT } from './mail-connection.service';
-import { addressesIn } from './mail-text';
+import { MailConnectionService, SHARED_ACCOUNT, archiveMailbox } from './mail-connection.service';
+import { addressesIn, messageIdsIn } from './mail-text';
 
 /** A deal whose history a letter is in, as the mail list shows it. */
 export interface LetterDeal {
@@ -52,6 +52,15 @@ const OF_CLIENT = `(EXISTS (${IN_DEALS})
 const READ_BY = `(t0.outgoing = true OR EXISTS (SELECT 1 FROM email_read er WHERE er.email_id = t0.id AND er.user_id = :reader))`;
 
 /**
+ * The conversation of a letter in the list («Группировать письма одной темы»): the first letter of its
+ * References (mail programs list the whole chain from its first letter; so do the replies sent from the
+ * CRM), else the letter it answers, else itself.
+ */
+const THREAD_KEY = `COALESCE(NULLIF(split_part(COALESCE(t0.reference_ids, ''), ' ', 1), ''), t0.in_reply_to, t0.message_id, 'id:' || t0.id)`;
+// the HTML of the earlier letters of a conversation is sent with it up to this size each (bigger: its text)
+const THREAD_HTML_MAX = 400_000;
+
+/**
  * The stored emails as the staff work with them: list, open (marks read),
  * spam, delete. Admin and manager see every email, an agent the emails of their own
  * mailboxes (their address, a mailbox the mail server accepted the password of), the replies
@@ -72,35 +81,145 @@ export class MailboxService {
     private loggerService: LoggerService,
   ) {}
 
+  /** An agent sees only the emails of their own mailboxes; admin and manager see all. */
+  private async onlyOwn(qb: SelectQueryBuilder<Email>, user: User | null): Promise<void> {
+    if (!user || user.role != RoleEnum.AGENT) return;
+    const own = await this.ownAddresses(user);
+    const accounts = await this.ownAccounts(user);
+    qb.leftJoin('t0.to', 't4')
+      .leftJoin('t0.cc', 't5')
+      .andWhere(
+        `(t0.sent_by_id = :user_id OR LOWER(t0.from) IN (:...own) OR t4.value ~* :own_re OR t5.value ~* :own_re
+            OR t0.mail_account IN (:...own_accounts)
+            OR t0.in_reply_to IN (SELECT o.message_id FROM email o WHERE o.sent_by_id = :user_id AND o.message_id IS NOT NULL)
+            OR t0.responsible_id = :user_id
+            OR EXISTS (${IN_DEALS} AND dh.agent_id = :user_id))`,
+        {
+          user_id: user.id,
+          // IN () is a syntax error; the pattern never matches an empty list
+          own: own.length ? own : [''],
+          own_re: addressPattern(own),
+          // a letter of their own mailbox (Bcc, a list): 0 is the shared mailbox and never anybody's own
+          own_accounts: accounts.length ? accounts : [-1],
+        },
+      );
+  }
+
+  /**
+   * The list by conversations (`threads=true`): of the letters the list would show, one row per conversation —
+   * its newest letter there, with `thread_count` (the letters of the whole conversation the user may see, sent
+   * and archived ones too), `thread_ids` (its letters in this list, for «В архив», «Удалить», «Прочитано») and
+   * `thread_unread`. Newest conversations first.
+   */
+  private async conversations(
+    qb: SelectQueryBuilder<Email>,
+    query: SearchEmailDto,
+    user: User | null,
+    authUser: AuthUser | null,
+  ): Promise<PaginationResponseDto<Email[]>> {
+    const limit = this.helperService.normalizeLimit(query.limit);
+    const skip = this.helperService.normalizeSkip(query.skip);
+    const inner = qb
+      .clone()
+      .select('t0.id', 'id')
+      .addSelect(THREAD_KEY, 'tk')
+      .addSelect('t0.sent_at', 'sent_at')
+      .addSelect(user ? READ_BY : 't0.read', 'rd')
+      .distinct(true)
+      .orderBy();
+    if (user) inner.setParameter('reader', user.id);
+    const [sql, params] = inner.getQueryAndParameters();
+    const grouped = `WITH x AS (${sql}),
+      y AS (SELECT id, tk, sent_at,
+                   ROW_NUMBER() OVER (PARTITION BY tk ORDER BY sent_at DESC NULLS LAST, id DESC) AS rn,
+                   array_agg(id) OVER (PARTITION BY tk) AS ids,
+                   bool_and(rd) OVER (PARTITION BY tk) AS all_read
+              FROM x)`;
+    const limitAt = params.length + 1;
+    const rows: { id: number; tk: string; ids: number[]; all_read: boolean }[] = await this.dataSource.query(
+      `${grouped} SELECT id, tk, ids, all_read FROM y WHERE rn = 1
+        ORDER BY sent_at DESC NULLS LAST, id DESC LIMIT $${limitAt} OFFSET $${limitAt + 1}`,
+      [...params, limit, skip],
+    );
+    const counted: { n: number }[] = await this.dataSource.query(
+      `WITH x AS (${sql}) SELECT count(DISTINCT tk)::int AS n FROM x`,
+      params,
+    );
+
+    const data: Email[] = [];
+    if (rows.length) {
+      const load = this.helperService
+        .withRelations(this.emailRepository.createQueryBuilder('t0'), ['to', 'cc', 'from_user', 'files'], 't0', 6)
+        .where('t0.id IN (:...ids)', { ids: rows.map((row) => Number(row.id)) });
+      if (query.deleted?.toLowerCase() === 'true') load.withDeleted();
+      const byId = new Map((await load.getMany()).map((email) => [email.id, email]));
+
+      // the letters of each conversation in every folder (not spam, not deleted), a copy in two mailboxes once
+      const all = this.emailRepository.createQueryBuilder('t0');
+      await this.onlyOwn(all, user);
+      const totals: { tk: string; n: string }[] = await all
+        .select(THREAD_KEY, 'tk')
+        .addSelect(`COUNT(DISTINCT COALESCE(t0.message_id, 'id:' || t0.id))`, 'n')
+        .andWhere('t0.is_spam = false')
+        .andWhere(`${THREAD_KEY} IN (:...thread_keys)`, { thread_keys: rows.map((row) => row.tk) })
+        .groupBy(THREAD_KEY)
+        .getRawMany();
+      const whole = new Map(totals.map((row) => [row.tk, Number(row.n)]));
+
+      for (const row of rows) {
+        const email = byId.get(Number(row.id));
+        if (!email) continue;
+        const ids = (row.ids ?? []).map(Number).sort((a, b) => a - b);
+        Object.assign(email, {
+          thread_count: Math.max(whole.get(row.tk) ?? 0, ids.length, 1),
+          thread_ids: ids,
+          thread_unread: !row.all_read,
+        });
+        data.push(email);
+      }
+    }
+
+    const page = new PaginationResponseDto<Email[]>();
+    page.data = data;
+    page.count = Number(counted[0]?.n ?? 0);
+    page.page_size = limit;
+    page.current_page = Math.floor(skip / limit) + 1;
+    page.last_page = Math.max(1, Math.ceil(page.count / limit));
+    await this.describe(page.data, authUser ?? toAuthUser(user));
+    await this.readFor(page.data, user);
+    await this.marksFor(page.data, user);
+    // unread while any of its letters here is
+    for (const email of page.data) if ((email as Email & { thread_unread?: boolean }).thread_unread) email.read = false;
+    return page;
+  }
+
   async fetchLocalEmails(
     query: SearchEmailDto,
     user: User = null,
     authUser: AuthUser = null,
   ): Promise<PaginationResponseDto<Email[]>> {
+    const { qb, relations } = await this.filtered(query, user);
+    if (query.threads?.toLowerCase() === 'true') return this.conversations(qb, query, user, authUser);
+
+    const page = await this.helperService.withPagination(
+      this.helperService.withRelations(qb, relations, 't0', 6),
+      query,
+    );
+    await this.describe(page.data ?? [], authUser ?? toAuthUser(user));
+    await this.readFor(page.data ?? [], user);
+    await this.marksFor(page.data ?? [], user);
+    return page;
+  }
+
+  /** The letters the list asks for (folder, filters, «Поиск») of those the user may see. */
+  private async filtered(
+    query: SearchEmailDto,
+    user: User | null,
+  ): Promise<{ qb: SelectQueryBuilder<Email>; relations: string[] }> {
     const qb = this.emailRepository.createQueryBuilder('t0');
     const relations = ['to', 'cc', 'from_user'];
 
-    // An agent sees only the emails of their own mailboxes; admin and manager see all.
-    if (user && user.role == RoleEnum.AGENT) {
-      const own = await this.ownAddresses(user);
-      const accounts = await this.ownAccounts(user);
-      qb.leftJoin('t0.to', 't4')
-        .leftJoin('t0.cc', 't5')
-        .andWhere(
-          `(t0.sent_by_id = :user_id OR LOWER(t0.from) IN (:...own) OR t4.value ~* :own_re OR t5.value ~* :own_re
-            OR t0.mail_account IN (:...own_accounts)
-            OR t0.in_reply_to IN (SELECT o.message_id FROM email o WHERE o.sent_by_id = :user_id AND o.message_id IS NOT NULL)
-            OR EXISTS (${IN_DEALS} AND dh.agent_id = :user_id))`,
-          {
-            user_id: user.id,
-            // IN () is a syntax error; the pattern never matches an empty list
-            own: own.length ? own : [''],
-            own_re: addressPattern(own),
-            // a letter of their own mailbox (Bcc, a list): 0 is the shared mailbox and never anybody's own
-            own_accounts: accounts.length ? accounts : [-1],
-          },
-        );
-    }
+    await this.onlyOwn(qb, user);
 
     // a manager's look into an employee's mailbox («Почты агентов»): the letters to the address (one
     // row per address now; older rows with several addresses are matched inside the header), and since
@@ -124,6 +243,33 @@ export class MailboxService {
       });
     }
 
+    // «Поиск»: each word somewhere in the letter (the sender, the subject, the text, the recipients, a file's name)
+    const words = (query.search ?? '').trim().split(/\s+/).filter(Boolean).slice(0, 6);
+    words.forEach((word, i) => {
+      const key = `search_${i}`;
+      qb.andWhere(
+        `(t0.from ILIKE :${key} OR t0.from_name ILIKE :${key} OR t0.subject ILIKE :${key} OR t0.body ILIKE :${key}
+          OR EXISTS (SELECT 1 FROM email_to st WHERE st.email_id = t0.id AND st.value ILIKE :${key})
+          OR EXISTS (SELECT 1 FROM email_cc sc WHERE sc.email_id = t0.id AND sc.value ILIKE :${key})
+          OR EXISTS (SELECT 1 FROM file sf WHERE sf.email_id = t0.id AND sf.name ILIKE :${key}))`,
+        { [key]: `%${word.replace(/[\\%_]/g, (c) => '\\' + c)}%` },
+      );
+    });
+
+    // «Отмеченные флажком» (the user's own flags)
+    if (query.flagged?.toLowerCase() === 'true') {
+      qb.andWhere('EXISTS (SELECT 1 FROM email_flag ef WHERE ef.email_id = t0.id AND ef.user_id = :flag_user)', {
+        flag_user: user?.id ?? -1,
+      });
+    }
+
+    // «Назначенные мне» / a staff member's
+    if (query.responsible) {
+      qb.andWhere('t0.responsible_id = :responsible', {
+        responsible: query.responsible === 'me' ? (user?.id ?? -1) : Number(query.responsible),
+      });
+    }
+
     if (query.deleted?.toLowerCase() === 'true') {
       // «Удалённые»: what was deleted in the CRM or lies in the Trash mailbox
       qb.withDeleted().andWhere('t0.deleted_at IS NOT NULL');
@@ -131,6 +277,21 @@ export class MailboxService {
       qb.andWhere('t0.is_spam = true');
     } else {
       qb.andWhere('t0.is_spam = false');
+      // «Архив» shows the archived letters; «Входящие» / «Отправленные» the others; a folder of the
+      // user's own shows its letters wherever they are
+      if (query.archived?.toLowerCase() === 'true') {
+        qb.andWhere('t0.archived = true');
+      } else if (!query.folder_id && query.flagged?.toLowerCase() !== 'true') {
+        qb.andWhere('t0.archived = false');
+      }
+    }
+
+    if (query.folder_id) {
+      qb.andWhere(
+        `EXISTS (SELECT 1 FROM mail_folder_letter fl JOIN mail_folder mf ON mf.id = fl.folder_id
+                  WHERE fl.email_id = t0.id AND mf.id = :folder_id AND mf.user_id = :folder_user)`,
+        { folder_id: Number(query.folder_id), folder_user: user?.id ?? -1 },
+      );
     }
 
     // The deals of a letter are the deals whose history it is in (it used to be the deals of the
@@ -196,13 +357,105 @@ export class MailboxService {
       });
     }
 
-    const page = await this.helperService.withPagination(
-      this.helperService.withRelations(qb, relations, 't0', 6),
-      query,
+    return { qb, relations };
+  }
+
+  /**
+   * The numbers beside the folders: the unread letters of «Входящие» and «Спам», the flagged ones, those the
+   * user is responsible for (not archived).
+   */
+  async counters(user: User): Promise<{ inbox: number; spam: number; flagged: number; responsible: number }> {
+    const count = async (where: string, params: Record<string, unknown> = {}): Promise<number> => {
+      const qb = this.emailRepository.createQueryBuilder('t0');
+      await this.onlyOwn(qb, user);
+      const row = await qb.select('COUNT(DISTINCT t0.id)', 'n').andWhere(where, { reader: user.id, ...params }).getRawOne<{ n: string }>();
+      return Number(row?.n ?? 0);
+    };
+    const [inbox, spam, flagged, responsible] = await Promise.all([
+      count(`t0.outgoing = false AND t0.is_spam = false AND t0.archived = false AND NOT ${READ_BY}`),
+      count(`t0.is_spam = true AND NOT ${READ_BY}`),
+      count('t0.is_spam = false AND EXISTS (SELECT 1 FROM email_flag ef WHERE ef.email_id = t0.id AND ef.user_id = :reader)'),
+      count('t0.is_spam = false AND t0.archived = false AND t0.responsible_id = :reader'),
+    ]);
+    return { inbox, spam, flagged, responsible };
+  }
+
+  /**
+   * «Отметить все прочитанными»: every unread letter of the list (its folder and filters) read for the user,
+   * at most 5000 at a time; \Seen on the mail server is set afterwards, letter by letter.
+   */
+  async readAll(query: SearchEmailDto, user: User): Promise<{ read: number }> {
+    const { qb } = await this.filtered(query, user);
+    const rows = await qb
+      .select('t0.id', 'id')
+      .distinct(true)
+      .andWhere(`NOT ${READ_BY}`, { reader: user.id })
+      .limit(5000)
+      .getRawMany<{ id: number }>();
+    const ids = rows.map((row) => Number(row.id));
+    if (!ids.length) return { read: 0 };
+    await this.dataSource.query(
+      `INSERT INTO email_read (email_id, user_id) SELECT unnest($1::int[]), $2 ON CONFLICT DO NOTHING`,
+      [ids, user.id],
     );
-    await this.describe(page.data ?? [], authUser ?? toAuthUser(user));
-    await this.readFor(page.data ?? [], user);
-    return page;
+    void this.seenOnServer(ids, user);
+    return { read: ids.length };
+  }
+
+  /** \Seen on the mail server for the letters read in the CRM (where readBy sets it), one by one. */
+  private async seenOnServer(ids: number[], user: User): Promise<void> {
+    for (const id of ids.slice(0, 1000)) {
+      try {
+        const email = await this.emailRepository.findOne({ where: { id } });
+        if (email && email.email_id && email.read === false) await this.readBy(email, user);
+      } catch (error) {
+        this.loggerService.warn(`mail: \\Seen of letter ${id} not set: ${(error as Error)?.message}`);
+      }
+    }
+  }
+
+  /** The letters, if the user may work with each of them (403 for any other). */
+  async accessible(ids: number[], user: User): Promise<Email[]> {
+    const letters: Email[] = [];
+    for (const id of [...new Set(ids.map(Number))]) letters.push(await this.getAccessibleEmail(id, user));
+    return letters;
+  }
+
+  /**
+   * `flagged` of the letters for the user, `responsible` ({ id, username }), `remind_at` of a reminder the user
+   * set (others' reminders are theirs).
+   */
+  private async marksFor(emails: Email[], user: User | null): Promise<void> {
+    if (!emails.length) return;
+    const ids = emails.map((e) => e.id);
+    const flagged = user
+      ? new Set(
+          (
+            (await this.dataSource.query(`SELECT email_id FROM email_flag WHERE user_id = $1 AND email_id = ANY($2)`, [
+              user.id,
+              ids,
+            ])) as { email_id: number }[]
+          ).map((row) => Number(row.email_id)),
+        )
+      : new Set<number>();
+    const marks: { id: number; responsible_id: number | null; username: string | null; remind_at: Date | null; remind_by_id: number | null }[] =
+      await this.dataSource.query(
+        `SELECT e.id, e.responsible_id, u.username, e.remind_at, e.remind_by_id
+           FROM email e LEFT JOIN "user" u ON u.id = e.responsible_id
+          WHERE e.id = ANY($1)`,
+        [ids],
+      );
+    const byId = new Map(marks.map((row) => [Number(row.id), row]));
+    for (const email of emails) {
+      const row = byId.get(email.id);
+      Object.assign(email, {
+        flagged: flagged.has(email.id),
+        responsible: row?.responsible_id ? { id: Number(row.responsible_id), username: row.username ?? '' } : null,
+        remind_at: row?.remind_at && user && Number(row.remind_by_id) === user.id ? row.remind_at : null,
+      });
+      delete (email as Partial<Email>).responsible_id;
+      delete (email as Partial<Email>).remind_by_id;
+    }
   }
 
   /** `read` of the letters as the user sees it: opened by them (email_read), or sent by us. */
@@ -268,6 +521,7 @@ export class MailboxService {
 
     email.html = await this.htmlOf(email.id);
     await this.describe([email], authUser ?? toAuthUser(user));
+    await this.marksFor([email], user);
 
     // whom a reply goes to: the sender, or for a letter we sent its recipients; «Ответить всем»
     // adds the others of To / Cc. Our own addresses (the shared mailbox, the user's) are left out.
@@ -484,11 +738,120 @@ export class MailboxService {
     return letters;
   }
 
-  /** One letter the user may read, with its HTML part (the letter answered, the assistant's context). */
-  async accessibleLetter(id: number, user: User): Promise<Email> {
-    const email = await this.getAccessibleEmail(id, user, ['from_user']);
+  /** One letter the user may read, with its HTML part (the letter answered or forwarded, the assistant's context). */
+  async accessibleLetter(id: number, user: User, relations: string[] = ['from_user']): Promise<Email> {
+    const email = await this.getAccessibleEmail(id, user, relations);
     email.html = await this.htmlOf(email.id);
     return email;
+  }
+
+  /**
+   * The conversation of a letter: the letters linked to it by Message-ID / In-Reply-To / References (the
+   * replies of either side, as mail programs keep a thread), those the user may read, oldest first, at
+   * most the latest 50. Copies of one letter (several mailboxes) count once. [] when it is alone.
+   */
+  async thread(id: number, user: User): Promise<Email[]> {
+    const email = await this.getAccessibleEmail(id, user);
+    const known = new Set<string>([
+      ...messageIdsIn(email.message_id),
+      ...messageIdsIn(email.in_reply_to),
+      ...messageIdsIn(email.reference_ids),
+    ]);
+    const found = new Map<number, { id: number; message_id: string | null }>();
+    for (let round = 0; round < 4 && known.size; round++) {
+      const rows: { id: number; message_id: string | null; in_reply_to: string | null; reference_ids: string | null }[] =
+        await this.dataSource.query(
+          `SELECT id, message_id, in_reply_to, reference_ids FROM email
+            WHERE deleted_at IS NULL AND is_spam = false
+              AND (message_id = ANY($1) OR in_reply_to = ANY($1)
+                   OR (reference_ids IS NOT NULL AND string_to_array(reference_ids, ' ') && $1::text[]))
+            ORDER BY sent_at DESC LIMIT 300`,
+          [[...known]],
+        );
+      const before = known.size;
+      for (const row of rows) {
+        found.set(Number(row.id), { id: Number(row.id), message_id: row.message_id });
+        for (const ref of [...messageIdsIn(row.message_id), ...messageIdsIn(row.in_reply_to), ...messageIdsIn(row.reference_ids)]) {
+          known.add(ref);
+        }
+      }
+      if (known.size === before) break;
+    }
+    found.set(email.id, { id: email.id, message_id: email.message_id });
+    if (found.size < 2) return [];
+
+    const letters = await this.helperService
+      .withRelations(this.emailRepository.createQueryBuilder('t0'), ['to', 'cc', 'sent_by', 'files'])
+      .addSelect('t0.html')
+      .where('t0.id IN (:...ids)', { ids: [...found.keys()] })
+      .orderBy('t0.sent_at', 'ASC')
+      .addOrderBy('t0.id', 'ASC')
+      .getMany();
+    const seen = new Set<string>();
+    const out: Email[] = [];
+    for (const letter of letters) {
+      // a copy of a letter already listed (delivered to two mailboxes the CRM reads): the one with the lower id
+      const key = letter.message_id ?? `id:${letter.id}`;
+      if (seen.has(key) && letter.id !== email.id) continue;
+      if (!(await this.canAccessEmail(letter, user))) continue;
+      seen.add(key);
+      delete letter.sent_by;
+      // a very big HTML stays on the server: the page shows the text of that letter and opens it on request
+      if ((letter.html ?? '').length > THREAD_HTML_MAX) letter.html = null;
+      out.push(letter);
+    }
+    if (out.length < 2) return [];
+    await this.readFor(out, user);
+    return out.slice(-50);
+  }
+
+  /**
+   * «В архив» / «Вернуть из архива»: the letter leaves «Входящие» / «Отправленные» (or comes back). On its mail
+   * server it is moved to the Archive folder (EMAIL_ARCHIVE_MAILBOX, made when missing) and back, so that the
+   * mail program shows the same; when the server cannot, it is archived in the CRM only.
+   * Who may delete a letter may archive it (the letters of the shared mailbox are everybody's).
+   */
+  async setArchived(id: number, user: User, archived: boolean): Promise<void> {
+    const email = await this.getAccessibleEmail(id, user);
+    if (!(await this.mayDelete(email, user))) {
+      throw new ForbiddenException('Убирать в архив письма общего ящика может только администратор или руководитель');
+    }
+    if (email.archived === archived) return;
+    const { inbox, sent } = this.connection.mailboxes;
+    const archive = archiveMailbox();
+    const from = archived ? [inbox, sent] : [archive];
+    const target = archived ? archive : email.outgoing ? sent : inbox;
+
+    if ((email.email_id || email.message_id) && target && from.includes(email.from_mailbox)) {
+      try {
+        const account = email.mail_account ?? SHARED_ACCOUNT;
+        if (archived) {
+          const client = await this.connection.client(account);
+          if (!(await client.list()).some((folder) => folder.path === archive)) await client.mailboxCreate(archive);
+        }
+        await this.withLetterMailbox(email, async (imap) => {
+          // its number in the folder; a letter copied without it (sent from the CRM) is found by its Message-ID
+          let uid = email.email_id ? String(email.email_id) : '';
+          if (!uid && email.message_id) {
+            const found = await imap.search({ header: { 'message-id': email.message_id } }, { uid: true });
+            uid = found && found.length ? String(found[0]) : '';
+          }
+          if (!uid) throw new Error('the letter is not in its folder');
+          const moved = await imap.messageMove(uid, target, { uid: true });
+          if (!moved) throw new Error('the server did not move the letter');
+          const validity = moved.uidValidity ?? (await imap.status(target, { uidValidity: true })).uidValidity;
+          await this.emailRepository.update(email.id, {
+            email_id: moved.uidMap?.get(+uid) ?? null,
+            from_mailbox: moved.destination ?? target,
+            uidvalidity: validity ? String(validity) : null,
+          });
+        });
+      } catch (error) {
+        // the letter stays in its folder on the server; the CRM keeps it archived all the same
+        this.loggerService.warn(`mail: letter ${email.id} ${archived ? 'archived' : 'unarchived'} in the CRM only: ${(error as Error)?.message}`);
+      }
+    }
+    await this.emailRepository.update(email.id, { archived });
   }
 
   private async htmlOf(id: number): Promise<string | null> {
@@ -612,6 +975,11 @@ export class MailboxService {
     }
 
     if (email.sent_by?.id === user.id) {
+      return true;
+    }
+
+    // «Ответственный»: a letter given to them to answer
+    if (email.responsible_id === user.id) {
       return true;
     }
 

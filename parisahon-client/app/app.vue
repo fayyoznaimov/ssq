@@ -4,6 +4,8 @@
 			<NuxtLayout>
 				<NuxtPage />
 			</NuxtLayout>
+			<!-- «Отменить отправку» of a letter, on whatever page the user went to after «Отправить» -->
+			<UndoSendBar />
 		</body>
 	</html>
 </template>
@@ -11,6 +13,7 @@
 <script lang="ts" setup>
 import "moment/dist/locale/ru";
 import "@vuepic/vue-datepicker/dist/main.css";
+import UndoSendBar from "~/components/mail/UndoSendBar.vue";
 
 // The tab says «Сделки — Parisa CRM»; a page without a title of its own is «Parisa CRM»
 const APP_TITLE = "Parisa CRM";

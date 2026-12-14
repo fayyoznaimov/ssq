@@ -20,6 +20,8 @@ import { WhichFiles } from '../trigger/dto/assign.trigger.dto';
 @Index('IDX_file_email', ['email'])
 // the files an employee uploaded (the desktop): migration 1795724000000-key-indexes
 @Index('IDX_file_uploaded_by', { synchronize: false })
+// the attachments still on the mail server, found by their path (partial): migration 1795890000000-mail-file-parts
+@Index('IDX_file_mail_part', { synchronize: false })
 @Entity()
 export class File {
   @PrimaryGeneratedColumn()

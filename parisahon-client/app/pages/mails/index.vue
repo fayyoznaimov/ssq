@@ -1,122 +1,99 @@
 <template>
     <div class="flex flex-col gap-8">
-        <!-- wraps on a phone: the folders, the filter and the buttons on the right used to be cut off -->
-        <BaseCard
-            class="w-full flex flex-wrap gap-2 p-2"
-        >
-            <form
-                class="flex flex-wrap gap-2"
-                @submit.prevent="() => fetchEmails()"
-            >
-                <div>
-                    <input
-                        id="filter-incoming"
-                        v-model="filters.direction"
-                        type="radio"
-                        name="direction"
-                        value="incoming"
-                        class="peer apperance-none opacity-0 h-0 -z-10 absolute"
-                        checked
+        <div class="flex flex-col gap-4 lg:flex-row lg:items-start">
+            <!-- the folders, as a mail service has them: a column on a computer, a row that scrolls on a phone -->
+            <aside class="flex shrink-0 flex-col gap-3 lg:sticky lg:top-4 lg:w-60">
+                <BaseButton color="primary" class="w-full" title="Написать письмо (N)" @click="compose.open()">
+                    <Icon name="ph:pencil-simple-line" class="size-5 me-1" />
+                    Написать письмо
+                </BaseButton>
+                <nav class="-mx-1 flex gap-1 overflow-x-auto px-1 pb-1 lg:mx-0 lg:flex-col lg:overflow-visible lg:px-0 lg:pb-0">
+                    <button
+                        v-for="item of systemFolders"
+                        :key="item.value"
+                        type="button"
+                        class="flex shrink-0 items-center gap-2 rounded-md px-3 py-2 text-sm transition-colors"
+                        :class="filters.direction === item.value ? 'bg-primary-600/10 font-medium text-primary-700 dark:bg-primary-600/30 dark:text-primary-100' : 'text-muted-700 hover:bg-muted-100 dark:text-muted-200 dark:hover:bg-muted-700'"
+                        @click="openDirection(item.value)"
                     >
-                    <label
-                        for="filter-incoming"
-                        class="nui-button nui-button-medium nui-button-rounded nui-button-pastel 
-                        dark:text-primary-200 hover:bg-primary-600/10 dark:hover:bg-primary-600/40 hover:text-primary-600 
-                        dark:peer-checked:bg-primary-600/40 dark:peer-checked:text-primary-200 peer-checked:bg-primary-600/10 peer-checked:text-primary-600"
-                    >
-                        <Icon
-                            name="ph:tray"
-                            class="size-5 mr-1"
-                        />
-                        Входящие
-                    </label>
+                        <Icon :name="item.icon" class="size-5 shrink-0" />
+                        <span class="whitespace-nowrap lg:flex-1 lg:text-left">{{ item.label }}</span>
+                        <span
+                            v-if="item.count"
+                            class="rounded-full px-1.5 text-xs font-semibold leading-5"
+                            :class="item.strong ? 'bg-primary-600 text-white' : 'text-muted-500 dark:text-muted-400'"
+                        >{{ item.count }}</span>
+                    </button>
+                </nav>
+                <!-- «Мои папки»: the user's own folders (a letter put in one stays in its folder of the mail too) -->
+                <section class="flex flex-col gap-1 lg:border-t lg:border-muted-200 lg:pt-3 lg:dark:border-muted-700">
+                    <div class="flex items-center justify-between gap-2 px-3">
+                        <p class="text-[11px] font-semibold uppercase tracking-wide text-muted-400">Мои папки</p>
+                        <button v-if="!creatingFolder" type="button" class="text-xs text-primary-600 hover:underline dark:text-primary-300" title="Новая папка" @click="startFolder()">+ Новая</button>
+                    </div>
+                    <nav v-if="folders.length" class="-mx-1 flex gap-1 overflow-x-auto px-1 pb-1 lg:mx-0 lg:flex-col lg:overflow-visible lg:px-0 lg:pb-0">
+                        <button
+                            v-for="folder of folders"
+                            :key="folder.id"
+                            type="button"
+                            class="flex shrink-0 items-center gap-2 rounded-md px-3 py-2 text-sm transition-colors"
+                            :class="filters.direction === 'folder' && folderId === folder.id ? 'bg-primary-600/10 font-medium text-primary-700 dark:bg-primary-600/30 dark:text-primary-100' : 'text-muted-700 hover:bg-muted-100 dark:text-muted-200 dark:hover:bg-muted-700'"
+                            @click="openFolder(folder.id)"
+                        >
+                            <Icon name="ph:folder" class="size-5 shrink-0" />
+                            <span class="max-w-[10rem] truncate lg:max-w-none lg:flex-1 lg:text-left">{{ folder.name }}</span>
+                            <span class="text-xs text-muted-500 dark:text-muted-400">{{ folder.count }}</span>
+                        </button>
+                    </nav>
+                    <form v-if="creatingFolder" class="flex flex-wrap items-center gap-1 px-1" @submit.prevent="createFolder">
+                        <input
+                            v-model="folderName"
+                            maxlength="80"
+                            placeholder="Название папки"
+                            class="min-w-0 flex-1 rounded-md border border-muted-300 bg-transparent px-2 py-1 text-sm text-muted-900 outline-none dark:border-muted-600 dark:text-white"
+                        >
+                        <BaseButton size="sm" type="submit" color="primary" :disabled="!folderName.trim()">{{ renamingFolder ? 'Сохранить' : 'Создать' }}</BaseButton>
+                        <BaseButton size="sm" variant="pastel" @click="creatingFolder = false; renamingFolder = false">Отмена</BaseButton>
+                    </form>
+                    <div v-if="filters.direction === 'folder' && currentFolder && !creatingFolder" class="flex gap-3 px-3 text-xs">
+                        <button type="button" class="text-muted-500 hover:underline dark:text-muted-300" @click="startFolder(currentFolder)">Переименовать</button>
+                        <button type="button" class="text-rose-600 hover:underline dark:text-rose-400" @click="removeFolder(currentFolder)">Удалить папку</button>
+                    </div>
+                </section>
+                <div class="flex flex-wrap gap-1 lg:flex-col lg:border-t lg:border-muted-200 lg:pt-3 lg:dark:border-muted-700">
+                    <button type="button" class="inline-flex items-center gap-2 rounded-md px-2 py-1.5 text-sm text-muted-600 lg:px-3 hover:bg-muted-100 dark:text-muted-300 dark:hover:bg-muted-700" @click="() => fetchEmails(true)">
+                        <Icon name="ph:arrows-clockwise" class="size-4" />Синхронизировать
+                    </button>
+                    <NuxtLink to="/mails/settings" class="inline-flex items-center gap-2 rounded-md px-2 py-1.5 text-sm text-muted-600 lg:px-3 hover:bg-muted-100 dark:text-muted-300 dark:hover:bg-muted-700">
+                        <Icon name="ph:gear" class="size-4" />Настройки почты
+                    </NuxtLink>
+                    <button type="button" class="hidden items-center gap-2 rounded-md px-3 py-1.5 text-sm text-muted-600 hover:bg-muted-100 dark:text-muted-300 dark:hover:bg-muted-700 lg:inline-flex" @click="showKeys = !showKeys">
+                        <Icon name="ph:keyboard" class="size-4" />Горячие клавиши
+                    </button>
+                    <dl v-if="showKeys" class="hidden grid-cols-[auto_1fr] gap-x-3 gap-y-1 px-3 text-xs text-muted-500 dark:text-muted-400 lg:grid">
+                        <template v-for="key of HOTKEYS" :key="key[0]">
+                            <dt class="font-mono text-muted-700 dark:text-muted-200">{{ key[0] }}</dt>
+                            <dd>{{ key[1] }}</dd>
+                        </template>
+                    </dl>
                 </div>
-                <div>
-                    <input
-                        id="filter-outgoing"
-                        v-model="filters.direction"
-                        type="radio"
-                        name="direction"
-                        value="outgoing"
-                        class="peer apperance-none opacity-0 h-0 -z-10 absolute"
-                    >
-                    <label
-                        for="filter-outgoing"
-                        class="nui-button nui-button-medium nui-button-rounded nui-button-pastel 
-                        dark:text-primary-200 hover:bg-primary-600/10 dark:hover:bg-primary-600/40 hover:text-primary-600 
-                        dark:peer-checked:bg-primary-600/40 dark:peer-checked:text-primary-200 peer-checked:bg-primary-600/10 peer-checked:text-primary-600"
-                    >
-                        <Icon
-                            name="ph:paper-plane-right"
-                            class="size-5 mr-1"
-                        />
-                        Отправленные
-                    </label>
-                </div>
-                <div>
-                    <input
-                        id="filter-spam"
-                        v-model="filters.direction"
-                        type="radio"
-                        name="direction"
-                        value="spam"
-                        class="peer apperance-none opacity-0 h-0 -z-10 absolute"
-                    >
-                    <label
-                        for="filter-spam"
-                        class="nui-button nui-button-medium nui-button-rounded nui-button-pastel 
-                        dark:text-primary-200 hover:bg-primary-600/10 dark:hover:bg-primary-600/40 hover:text-primary-600 
-                        dark:peer-checked:bg-primary-600/40 dark:peer-checked:text-primary-200 peer-checked:bg-primary-600/10 peer-checked:text-primary-600"
-                    >
-                        <Icon
-                            name="lucide:octagon-alert"
-                            class="size-5 mr-1"
-                        />
-                        Спам
-                    </label>
-                </div>
-                <div>
-                    <input
-                        id="filter-deleted"
-                        v-model="filters.direction"
-                        type="radio"
-                        name="direction"
-                        value="deleted"
-                        class="peer apperance-none opacity-0 h-0 -z-10 absolute"
-                    >
-                    <label
-                        for="filter-deleted"
-                        class="nui-button nui-button-medium nui-button-rounded nui-button-pastel
-                        dark:text-primary-200 hover:bg-primary-600/10 dark:hover:bg-primary-600/40 hover:text-primary-600
-                        dark:peer-checked:bg-primary-600/40 dark:peer-checked:text-primary-200 peer-checked:bg-primary-600/10 peer-checked:text-primary-600"
-                    >
-                        <Icon
-                            name="ph:trash"
-                            class="size-5 mr-1"
-                        />
-                        Удалённые
-                    </label>
-                </div>
-                <div v-if="false">
-                    <input
-                        id="filter-unread"
-                        v-model="unread"
-                        type="checkbox"
-                        class="peer apperance-none opacity-0 h-0 -z-10 absolute"
-                    >
-                    <label
-                        for="filter-unread"
-                        class="nui-button nui-button-medium nui-button-rounded nui-button-pastel 
-                        dark:text-primary-200 hover:bg-primary-600/10 dark:hover:bg-primary-600/40 hover:text-primary-600 
-                        dark:peer-checked:bg-primary-600/40 dark:peer-checked:text-primary-200 peer-checked:bg-primary-600/10 peer-checked:text-primary-600"
-                    >
-                        <Icon
-                            name="ph:envelope"
-                            class="size-5 mr-1"
-                        />
-                        Непрочитанные
-                    </label>
-                </div>
+            </aside>
+            <div class="flex min-w-0 flex-1 flex-col gap-3">
+                <!-- «Поиск»: always on screen; the other filters behind the funnel -->
+                <div class="flex flex-wrap items-center gap-2">
+                    <form class="relative min-w-[12rem] flex-1" role="search" @submit.prevent="onSearchNow">
+                        <Icon name="ph:magnifying-glass" class="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-400" />
+                        <input
+                            ref="searchRef"
+                            v-model="search"
+                            type="search"
+                            placeholder="Поиск: отправитель, тема, текст письма, имя файла"
+                            class="w-full rounded-md border border-muted-300 bg-white py-2 pl-9 pr-3 text-sm text-muted-900 outline-none focus:border-primary-500 dark:border-muted-600 dark:bg-muted-800 dark:text-white"
+                            @input="onSearchInput"
+                            @keydown.esc="clearSearch"
+                        >
+                    </form>
+                    <form class="flex" @submit.prevent="() => { currentPage = 1; fetchEmails(); }">
                 <TairoPopover
                     fixed
                     size="2md"
@@ -325,8 +302,7 @@
                         </div>
                     </template>
                 </TairoPopover>
-            </form>
-            <div class="ms-auto flex flex-wrap gap-2">
+                    </form>
                 <BaseAutocomplete
                     v-if="seesAllMail"
                     class="w-full sm:w-56"
@@ -343,39 +319,11 @@
                     @change="onEmailChange"
                     @input="onEmailInput"
                 />
-                <BaseButton @click="() => fetchEmails(true)">
-                    <Icon
-                        name="ph:arrows-clockwise"
-                        class="me-1"
-                    />
-                    Синхронизировать
-                </BaseButton>
-                <NuxtLink :to="{path: '/mails/settings'}">
-                    <BaseButton>
-                        <Icon
-                            name="ph:gear"
-                            class="me-1"
-                        />
-                        Настройки
-                    </BaseButton>
-                </NuxtLink>
-                <NuxtLink :to="{path: '/mails/new'}">
-                    <BaseButton
-                        color="primary"
-                    >
-                        <Icon
-                            name="ph:pen-fill"
-                            class="me-1"
-                        />
-                        Написать письмо
-                    </BaseButton>
-                </NuxtLink>
-            </div>
-        </BaseCard>
+                </div>
         <!-- how the copying of the mailboxes goes: a letter that cannot be loaded no longer stops the mail silently -->
         <div
             v-if="syncStatus && (!syncStatus.ok || syncStatus.last_success_at)"
-            class="-mt-6 flex flex-wrap items-center gap-2 text-xs"
+            class="flex flex-wrap items-center gap-2 text-xs"
             :class="syncStatus.ok ? 'text-muted-500 dark:text-muted-400' : 'text-amber-600 dark:text-amber-400'"
         >
             <Icon :name="syncStatus.ok ? 'ph:check-circle' : 'ph:warning'" class="size-4" />
@@ -387,8 +335,8 @@
         </div>
         <!-- «От клиентов» / «Неразобранные» (newsletters, a new client's first letter: «Привязать» in the letter) / «Все» -->
         <div
-            v-if="filters.direction === 'incoming'"
-            class="-mt-4 flex flex-wrap items-center gap-2"
+            v-if="filters.direction === 'incoming' && !search.trim()"
+            class="flex flex-wrap items-center gap-2"
         >
             <BaseButton
                 v-for="tab of clientTabs"
@@ -410,7 +358,45 @@
                 Письма без контакта и сделки: откройте письмо и нажмите «Привязать»
             </span>
         </div>
-        <main>
+        <!-- «Черновики»: letters being written and those set to go later -->
+        <main v-if="filters.direction === 'drafts'">
+            <div class="text-sm border border-muted-200 dark:border-muted-700 rounded-md overflow-hidden bg-white dark:bg-muted-800">
+                <BasePlaceload v-show="draftsLoading" class="h-2 w-full" />
+                <div v-if="!draftsLoading && !drafts.length" class="py-4 px-3 text-center text-muted-500 dark:text-muted-400">
+                    Черновиков нет: письмо, которое вы начали писать, сохраняется здесь само
+                </div>
+                <ul class="divide-y divide-muted-200 dark:divide-muted-700">
+                    <li v-for="item of drafts" :key="item.id" class="flex items-start gap-3 px-3 py-2.5 hover:bg-muted-50 dark:hover:bg-muted-900">
+                        <NuxtLink :to="`/mails/new?draft=${item.id}`" class="mail-cols min-w-0 flex-1">
+                            <div class="flex min-w-0 flex-col">
+                                <span class="truncate text-muted-900 dark:text-white">{{ [...(item.to ?? []), ...(item.cc ?? [])].join(', ') || '(без адреса)' }}</span>
+                                <span
+                                    class="truncate text-xs"
+                                    :class="item.status === 'failed' ? 'text-rose-600 dark:text-rose-400' : item.status === 'draft' ? 'text-muted-500 dark:text-muted-400' : 'text-primary-600 dark:text-primary-300'"
+                                    :title="item.error ?? ''"
+                                >{{ draftStatus(item) }}</span>
+                            </div>
+                            <span class="line-clamp-1 min-w-0 break-words">
+                                <span class="text-muted-900 dark:text-white">{{ item.subject?.trim() || '(без темы)' }}</span>
+                                <span v-if="draftSnippet(item)" class="text-muted-500 dark:text-muted-400"> — {{ draftSnippet(item) }}</span>
+                                <Icon v-if="item.files?.length || item.forward_of_email_id" name="ph:paperclip" class="size-4 ms-1 text-muted-400 align-[-3px]" />
+                            </span>
+                            <span class="hidden lg:block text-right text-xs text-muted-500 dark:text-muted-400">{{ shortDate(item.updated_at) }}</span>
+                        </NuxtLink>
+                        <button
+                            type="button"
+                            class="shrink-0 text-muted-400 hover:text-rose-600"
+                            :title="item.status === 'scheduled' ? 'Отменить отправку и удалить' : 'Удалить черновик'"
+                            :disabled="item.status === 'sending'"
+                            @click="removeDraft(item)"
+                        >
+                            <Icon name="ph:trash" class="size-4" />
+                        </button>
+                    </li>
+                </ul>
+            </div>
+        </main>
+        <main v-else>
             <!-- what to do with the chosen letters -->
             <div
                 v-if="selectedEmails.length"
@@ -435,6 +421,18 @@
                     <Icon :name="isLoadingMap.read ? 'lucide:loader-circle' : 'ph:envelope-simple-open'" class="size-4 text-primary-600 dark:text-primary-200" :class="isLoadingMap.read ? 'animate-spin' : ''" />
                     Прочитано
                 </button>
+                <button type="button" class="inline-flex items-center gap-1" @click="bulkFlag(!selectedEmails.every((e) => e.flagged))">
+                    <Icon :name="selectedEmails.every((e) => e.flagged) ? 'ph:flag' : 'ph:flag-fill'" class="size-4 text-rose-500" />
+                    {{ selectedEmails.every((e) => e.flagged) ? 'Снять флажок' : 'Флажок' }}
+                </button>
+                <label v-if="!['deleted', 'spam'].includes(filters.direction)" class="inline-flex items-center gap-1">
+                    <Icon name="ph:user-circle-plus" class="size-4 text-primary-600 dark:text-primary-200" />
+                    <select class="bg-transparent outline-none" @focus="loadStaff" @change="onBulkResponsible">
+                        <option value="">Ответственный…</option>
+                        <option value="0">Никто</option>
+                        <option v-for="person of staff" :key="person.id" :value="person.id">{{ person.username }}</option>
+                    </select>
+                </label>
                 <button
                     v-if="filters.direction === 'incoming' || filters.direction === 'outgoing'"
                     type="button"
@@ -444,6 +442,42 @@
                 >
                     <Icon :name="isLoadingMap.spamall ? 'lucide:loader-circle' : 'lucide:octagon-alert'" class="size-4 text-yellow-700 dark:text-yellow-200" :class="isLoadingMap.spamall ? 'animate-spin' : ''" />
                     В спам
+                </button>
+                <button
+                    v-if="['incoming', 'outgoing', 'folder'].includes(filters.direction) && selectedEmails.every(mayDelete)"
+                    type="button"
+                    class="inline-flex items-center gap-1"
+                    :disabled="isLoadingMap.archiveall"
+                    @click="() => setArchived(true)"
+                >
+                    <Icon :name="isLoadingMap.archiveall ? 'lucide:loader-circle' : 'ph:archive'" class="size-4 text-primary-600 dark:text-primary-200" :class="isLoadingMap.archiveall ? 'animate-spin' : ''" />
+                    В архив
+                </button>
+                <button
+                    v-if="filters.direction === 'archive'"
+                    type="button"
+                    class="inline-flex items-center gap-1"
+                    :disabled="isLoadingMap.archiveall"
+                    @click="() => setArchived(false)"
+                >
+                    <Icon name="ph:tray-arrow-up" class="size-4 text-primary-600 dark:text-primary-200" />
+                    Из архива
+                </button>
+                <label v-if="!['deleted', 'spam'].includes(filters.direction) && folders.length" class="inline-flex items-center gap-1">
+                    <Icon name="ph:folder-simple-plus" class="size-4 text-primary-600 dark:text-primary-200" />
+                    <select class="bg-transparent outline-none" @change="onBulkFolder">
+                        <option value="">В папку…</option>
+                        <option v-for="folder of folders" :key="folder.id" :value="folder.id">{{ folder.name }}</option>
+                    </select>
+                </label>
+                <button
+                    v-if="filters.direction === 'folder'"
+                    type="button"
+                    class="inline-flex items-center gap-1"
+                    @click="removeFromFolder"
+                >
+                    <Icon name="ph:folder-minus" class="size-4 text-primary-600 dark:text-primary-200" />
+                    Убрать из папки
                 </button>
                 <button
                     v-if="filters.direction === 'spam'"
@@ -481,20 +515,35 @@
                 </button>
             </div>
             <div class="text-sm border border-muted-200 dark:border-muted-700 rounded-md overflow-hidden">
-                <!-- the header: columns on a computer; on a phone a letter is a card of two lines -->
-                <div class="flex items-center gap-3 bg-muted-50 dark:bg-muted-800 px-3 py-2.5 text-xs uppercase font-semibold tracking-wider text-muted-700 dark:text-muted-400">
+                <!-- «Выделить все», «Отметить все прочитанными», «Группировать письма одной темы» -->
+                <div class="flex flex-wrap items-center gap-x-4 gap-y-1 bg-muted-50 px-3 py-2 text-xs text-muted-600 dark:bg-muted-800 dark:text-muted-300">
                     <BaseCheckbox
                         :checked="emails.data.length > 0 && selectedEmails.length === emails.data.length"
                         rounded="sm"
+                        label="Выделить все"
                         :classes="{wrapper: 'shrink-0'}"
-                        title="Выбрать все на странице"
+                        title="Выбрать все письма на странице"
                         @change="onSelectAll"
                     />
-                    <div class="mail-cols min-w-0 flex-1">
-                        <span>{{ filters.direction === 'outgoing' ? 'Кому' : 'От кого' }}</span>
-                        <span class="hidden lg:block">Тема и сообщение</span>
-                        <span class="hidden lg:block text-right">Дата</span>
-                    </div>
+                    <button
+                        v-if="canReadAll"
+                        type="button"
+                        class="inline-flex items-center gap-1 hover:text-primary-600 dark:hover:text-primary-300"
+                        :disabled="isLoadingMap.readall"
+                        title="Все непрочитанные письма этой папки (с фильтрами и поиском) станут прочитанными"
+                        @click="readAll"
+                    >
+                        <Icon :name="isLoadingMap.readall ? 'lucide:loader-circle' : 'ph:checks'" class="size-4" :class="isLoadingMap.readall ? 'animate-spin' : ''" />
+                        Отметить все прочитанными
+                    </button>
+                    <span v-if="search.trim() && !emailsLoading">Найдено: {{ emails.count }}</span>
+                    <label
+                        class="ms-auto flex cursor-pointer items-center gap-1.5"
+                        title="Письма одной переписки — одной строкой со счётчиком; в открытом письме — вся переписка по порядку"
+                    >
+                        <input v-model="grouped" type="checkbox" class="size-3.5 rounded border-muted-300 text-primary-600">
+                        Группировать письма одной темы
+                    </label>
                 </div>
                 <BasePlaceload
                     v-show="emailsLoading"
@@ -504,16 +553,20 @@
                     v-if="!emailsLoading && !emails.data.length"
                     class="bg-white dark:bg-muted-800 py-4 px-3 text-center text-muted-500 dark:text-muted-400"
                 >
-                    {{ clientTab === 'unsorted' && filters.direction === 'incoming' ? 'Неразобранных писем нет' : 'Писем нет' }}
+                    {{ search.trim() ? 'Ничего не найдено' : clientTab === 'unsorted' && filters.direction === 'incoming' ? 'Неразобранных писем нет' : 'Писем нет' }}
                 </div>
                 <ul
                     v-if="!emailsLoading && emails.data"
                     class="bg-white dark:bg-muted-800 divide-y divide-muted-200 dark:divide-muted-700 border-t border-t-muted-200 dark:border-t-muted-700"
                 >
+                    <template v-for="(email, index) in emails.data" :key="email.id">
+                    <!-- «Сегодня», «Вчера», «На этой неделе», the month: where the letters of another time begin -->
                     <li
-                        v-for="email in emails.data"
-                        :key="email.id"
-                        class="flex items-start gap-3 px-3 py-2.5 hover:bg-muted-50 dark:hover:bg-muted-900 transition-colors duration-300"
+                        v-if="index === 0 || dayGroup(email.sent_at) !== dayGroup(emails.data[index - 1]?.sent_at)"
+                        class="bg-muted-50 px-3 pb-1 pt-2.5 text-xs font-medium text-muted-500 dark:bg-muted-900/50 dark:text-muted-400"
+                    >{{ dayGroup(email.sent_at) }}</li>
+                    <li
+                        class="group flex items-start gap-3 px-3 py-2.5 hover:bg-muted-50 dark:hover:bg-muted-900 transition-colors duration-300"
                         :class="currentEmail?.id === email.id ? 'bg-primary-500/5' : ''"
                     >
                         <BaseCheckbox
@@ -530,10 +583,15 @@
                             <!-- who: the contact · the company, the address under it -->
                             <div class="flex min-w-0 items-start gap-2">
                                 <span
-                                    v-if="!email.read"
-                                    class="mt-1.5 shrink-0 inline-block bg-primary-600 dark:bg-primary-200 w-2 h-2 rounded-full"
-                                    title="Не прочитано"
+                                    class="mt-2.5 shrink-0 inline-block bg-primary-600 dark:bg-primary-200 w-2 h-2 rounded-full"
+                                    :class="email.read ? 'invisible' : ''"
+                                    :title="email.read ? undefined : 'Не прочитано'"
                                 />
+                                <span
+                                    class="flex size-7 shrink-0 select-none items-center justify-center rounded-full text-xs font-semibold text-white"
+                                    :style="{backgroundColor: avatarColor(email)}"
+                                    aria-hidden="true"
+                                >{{ avatarInitial(email) }}</span>
                                 <div class="flex min-w-0 flex-1 flex-col">
                                     <span class="truncate text-muted-900 dark:text-white" :class="!email.read ? 'font-semibold' : ''">{{ whoOf(email) }}</span>
                                     <span v-if="addressLine(email)" class="truncate text-xs text-muted-500 dark:text-muted-400">{{ addressLine(email) }}</span>
@@ -550,6 +608,16 @@
                                     :style="deal.stage_color ? {backgroundColor: deal.stage_color} : undefined"
                                     :title="[`№${deal.display_id} ${deal.label}`, deal.stage, deal.closed ? 'закрыта' : '', (email.deals?.length ?? 0) > 1 ? `и ещё сделок: ${(email.deals?.length ?? 1) - 1}` : ''].filter(Boolean).join(' · ')"
                                 >№{{ deal.display_id }} {{ deal.label }}</span>
+                                <span
+                                    v-if="email.responsible"
+                                    class="max-w-[8rem] shrink-0 truncate rounded-full bg-primary-500/10 px-1.5 text-xs leading-5 text-primary-700 dark:text-primary-200"
+                                    :title="`Ответственный: ${email.responsible.username}`"
+                                ><Icon name="ph:user-circle" class="size-3.5 align-[-2px]" /> {{ email.responsible.username }}</span>
+                                <span
+                                    v-if="(email.thread_count ?? 0) > 1"
+                                    class="shrink-0 rounded-full bg-muted-200 px-1.5 text-xs leading-5 text-muted-700 dark:bg-muted-600 dark:text-muted-100"
+                                    :title="`Переписка: ${email.thread_count} ${lettersWord(email.thread_count ?? 0)}`"
+                                >{{ email.thread_count }}</span>
                                 <span class="line-clamp-1 min-w-0 flex-1 break-words">
                                     <span class="text-muted-900 dark:text-white" :class="!email.read ? 'font-semibold' : ''">{{ email.subject?.trim() || '(без темы)' }}</span>
                                     <span v-if="snippetOf(email)" class="text-muted-500 dark:text-muted-400"> — {{ snippetOf(email) }}</span>
@@ -558,7 +626,18 @@
                             </div>
                             <span class="hidden lg:block text-right text-xs text-muted-500 dark:text-muted-400">{{ shortDate(email.sent_at) }}</span>
                         </button>
+                        <!-- «Отметить флажком»: on a computer it shows when the row is pointed at, or when it is set -->
+                        <button
+                            type="button"
+                            class="mt-0.5 shrink-0 rounded p-0.5 transition-opacity hover:bg-muted-100 dark:hover:bg-muted-700"
+                            :class="email.flagged ? 'text-rose-500' : 'text-muted-300 dark:text-muted-500 lg:opacity-0 lg:group-hover:opacity-100'"
+                            :title="email.flagged ? 'Снять флажок' : 'Отметить флажком'"
+                            @click.stop="toggleFlag(email)"
+                        >
+                            <Icon :name="email.flagged ? 'ph:flag-fill' : 'ph:flag'" class="size-4" />
+                        </button>
                     </li>
+                    </template>
                 </ul>
             </div>
         </main>
@@ -571,6 +650,8 @@
             :max-links-displayed="breakpoints.lg.value ? 7 : 1"
             shape="rounded"
         />
+            </div>
+        </div>
         <Transition
             :duration="300"
             name="drawer"
@@ -580,10 +661,42 @@
                 class="fixed right-0 top-0 bg-black/40 h-full w-full z-[9999]"
             >
                 <div
-                    v-click-outside="() => onEmailToggle(undefined)"
-                    class="bg-white h-full w-full max-w-[85vw] md:max-w-[80vw] inner ml-auto"
+                    v-click-outside="() => { if (!compose.state.value) onEmailToggle(undefined); }"
+                    class="bg-white h-full w-full md:max-w-[80vw] inner ml-auto"
                 >
-                    <Single :email="currentEmail" @changed="onLetterChanged" @linked="() => fetchEmails()" />
+                    <Single
+                        :key="currentEmail.id"
+                        :email="currentEmail"
+                        closable
+                        :has-prev="letterIndex > 0"
+                        :has-next="letterIndex >= 0 && letterIndex < emails.data.length - 1"
+                        @changed="onLetterChanged"
+                        @linked="() => fetchEmails()"
+                        @navigate="onNavigate"
+                        @close="() => onEmailToggle(undefined)"
+                        @read="() => { fetchUnsortedUnread(); fetchCounters(); }"
+                        @marked="onMarked"
+                    />
+                </div>
+            </div>
+        </Transition>
+        <!-- «Написать письмо», «Переслать», a draft again: the letter is written over the list (the draft is kept by itself) -->
+        <Transition :duration="300" name="drawer">
+            <div v-if="compose.state.value" class="fixed right-0 top-0 z-[10000] h-full w-full bg-black/40">
+                <div class="inner ml-auto flex h-full w-full flex-col bg-white dark:bg-muted-800 md:max-w-3xl">
+                    <div class="flex items-center gap-2 border-b border-muted-200 px-4 py-2.5 dark:border-muted-700">
+                        <span class="font-medium text-muted-900 dark:text-white">{{ compose.state.value.forward ? 'Переслать письмо' : compose.state.value.draft ? 'Черновик' : 'Новое письмо' }}</span>
+                        <span class="text-xs text-muted-400">черновик сохраняется сам</span>
+                        <button
+                            type="button"
+                            class="ms-auto rounded-md p-1.5 text-muted-600 hover:bg-muted-100 dark:text-muted-200 dark:hover:bg-muted-700"
+                            title="Закрыть (Esc): написанное останется в «Черновиках»"
+                            @click="compose.close()"
+                        ><Icon name="ph:x" class="size-5" /></button>
+                    </div>
+                    <div class="min-h-0 flex-1 overflow-y-auto p-4">
+                        <NewLetter :key="compose.key.value" embedded :params="compose.state.value" @done="onComposeDone" />
+                    </div>
                 </div>
             </div>
         </Transition>
@@ -615,12 +728,15 @@ import AddContactModal from "~/components/mail/AddContactModal.vue";
 import AddDealModal from "~/components/mail/AddDealModal.vue";
 import TairoPopover from "~/components/tairo/TairoPopover.vue";
 import { useAsync } from "~/composables/useAsync";
-import type { Email, MailSyncStatus } from "~/types/mail";
+import type { Email, MailCounters, MailDraft, MailFolder, MailSyncStatus } from "~/types/mail";
 import { type User, UserRole } from "~/types/user";
 import type { Stage } from "~/types/stage";
 import { addressesOf, letterSnippet } from "~/utils/mailView";
 
 import Single from "./index/[id].vue";
+import NewLetter from "./new.vue";
+import { useMailCompose } from "~/composables/useMailCompose";
+import { queryToString } from "~/composables/useService";
 
 definePageMeta({
     authRoute: true,
@@ -651,7 +767,7 @@ type Filters = {
     withAttachments: "" | "yes" | "no";
     read: "" | "yes" | "no";
     dates: string[];
-    direction: "incoming" | "outgoing" | "spam" | "deleted";
+    direction: "incoming" | "outgoing" | "spam" | "deleted" | "archive" | "drafts" | "folder" | "flagged" | "mine";
     sort: {
         [key in keyof Email]?: number
     },
@@ -700,6 +816,336 @@ const currentUser = useState<User>("user");
 // the filter «Почты агентов» works for admin and manager (they see every letter)
 const seesAllMail = computed(() => currentUser.value?.role === UserRole.Admin || currentUser.value?.role === UserRole.Manager);
 const syncStatus = ref<MailSyncStatus | null>(null);
+// «Черновики» and «Мои папки»
+const draftService = useService("emails/drafts", {auth: true});
+const folderService = useService("emails/folders", {auth: true});
+const drafts = ref<MailDraft[]>([]);
+const draftsLoading = ref(false);
+const folders = ref<MailFolder[]>([]);
+const folderId = ref<number | null>(null);
+const currentFolder = computed(() => folders.value.find((folder) => folder.id === folderId.value) ?? null);
+const creatingFolder = ref(false);
+const renamingFolder = ref(false);
+const folderName = ref("");
+
+const compose = useMailCompose();
+
+// the numbers beside the folders (GET /emails/counters)
+const counters = ref<MailCounters>({ inbox: 0, spam: 0, flagged: 0, responsible: 0 });
+
+async function fetchCounters() {
+    const result = await promiseResult(mailsService.get<MailCounters>("counters").exec());
+    if (result.ok && result.value) counters.value = result.value;
+}
+
+type Direction = Filters["direction"];
+const systemFolders = computed<{ value: Direction; label: string; icon: string; count?: number; strong?: boolean }[]>(() => [
+    { value: "incoming", label: "Входящие", icon: "ph:tray", count: counters.value.inbox, strong: true },
+    { value: "flagged", label: "Отмеченные", icon: "ph:flag", count: counters.value.flagged },
+    { value: "mine", label: "Назначенные мне", icon: "ph:user-circle", count: counters.value.responsible },
+    { value: "outgoing", label: "Отправленные", icon: "ph:paper-plane-right" },
+    { value: "drafts", label: "Черновики", icon: "ph:note-pencil", count: drafts.value.length },
+    { value: "archive", label: "Архив", icon: "ph:archive" },
+    { value: "spam", label: "Спам", icon: "lucide:octagon-alert", count: counters.value.spam },
+    { value: "deleted", label: "Удалённые", icon: "ph:trash" },
+]);
+
+function openDirection(value: Direction) {
+    currentPage.value = 1;
+    if (filters.direction === value) {
+        selectedEmails.value = [];
+        fetchEmails();
+    } else {
+        filters.direction = value;
+    }
+}
+
+// «Поиск»: every word in the sender, the subject, the text, the recipients or a file's name
+const search = ref(String(route.query.q ?? ""));
+const searchRef = ref<HTMLInputElement>();
+
+function onSearchNow() {
+    selectedEmails.value = [];
+    if (currentPage.value !== 1) currentPage.value = 1; // its watcher loads the list
+    else fetchEmails();
+}
+
+const onSearchInput = debounce(() => onSearchNow(), 450);
+
+function clearSearch() {
+    if (!search.value) return;
+    search.value = "";
+    onSearchNow();
+}
+
+const HOTKEYS: [string, string][] = [
+    ["N", "написать письмо"],
+    ["/", "поиск"],
+    ["R", "ответить"],
+    ["Shift + R", "ответить всем"],
+    ["F", "переслать"],
+    ["I", "флажок"],
+    ["E", "в архив"],
+    ["Delete", "удалить"],
+    ["Ctrl + ← / →", "предыдущее / следующее"],
+    ["Esc", "закрыть"],
+];
+const showKeys = ref(false);
+
+// «Отметить все прочитанными»: not where every letter is ours or deleted
+const canReadAll = computed(() => !["outgoing", "drafts", "deleted"].includes(filters.direction));
+
+async function readAll() {
+    const query = listQuery();
+    for (const key of ["sort", "skip", "limit", "threads"]) delete query[key];
+    const result = await promiseResult(runWithId(mailsService.patch<{ read: number }>(`read-all?${queryToString(query)}`, {}).exec() as any, "readall"));
+    if (!result.ok) return toast.show({message: result.error.message, type: "error", timeout: 4000});
+    emails.value.data = emails.value.data.map((email) => ({...email, read: true}));
+    const read = (result.value as { read?: number })?.read ?? 0;
+    toast.show({message: read ? `Прочитано писем: ${read}` : "Непрочитанных писем нет", type: "success", timeout: 3000});
+    fetchCounters();
+    fetchUnsortedUnread();
+}
+
+/** «Отметить флажком» for one row (a conversation: its letters of the list). */
+async function toggleFlag(email: Email) {
+    const flagged = !email.flagged;
+    const ids = idsOf([email]);
+    const result = await promiseResult(mailsService.patch("flag", { ids, flagged }).exec());
+    if (!result.ok) return toast.show({message: result.error.message, type: "error", timeout: 4000});
+    if (filters.direction === "flagged" && !flagged) emails.value.data = emails.value.data.filter((e) => e.id !== email.id);
+    else emails.value.data = emails.value.data.map((e) => e.id === email.id ? ({...e, flagged}) : e);
+    fetchCounters();
+}
+
+async function bulkFlag(flagged: boolean) {
+    const ids = idsOf(selectedEmails.value);
+    const result = await promiseResult(mailsService.patch("flag", { ids, flagged }).exec());
+    if (!result.ok) return toast.show({message: result.error.message, type: "error", timeout: 4000});
+    const chosen = new Set(selectedEmails.value.map((e) => e.id));
+    if (filters.direction === "flagged" && !flagged) emails.value.data = emails.value.data.filter((e) => !chosen.has(e.id));
+    else emails.value.data = emails.value.data.map((e) => chosen.has(e.id) ? ({...e, flagged}) : e);
+    selectedEmails.value = [];
+    fetchCounters();
+}
+
+// «Ответственный»: the staff a letter can be given to
+const staff = ref<{ id: number; username: string }[]>([]);
+
+async function loadStaff() {
+    if (staff.value.length) return;
+    const result = await promiseResult(mailsService.get<{ id: number; username: string }[]>("staff").exec());
+    if (result.ok) staff.value = result.value ?? [];
+}
+
+async function onBulkResponsible(e: Event) {
+    const select = e.target as HTMLSelectElement;
+    const value = select.value;
+    select.value = "";
+    if (value === "") return;
+    const ids = idsOf(selectedEmails.value);
+    const result = await promiseResult(mailsService.patch<{ responsible: { id: number; username: string } | null }>("responsible", { ids, user_id: Number(value) || null }).exec());
+    if (!result.ok) return toast.show({message: result.error.message, type: "error", timeout: 4000});
+    const responsible = (result.value as any)?.responsible ?? null;
+    const chosen = new Set(selectedEmails.value.map((e) => e.id));
+    emails.value.data = emails.value.data.map((e) => chosen.has(e.id) ? ({...e, responsible}) : e);
+    selectedEmails.value = [];
+    toast.show({message: responsible ? `Ответственный: ${responsible.username}` : "Ответственного нет", type: "success", timeout: 3000});
+    fetchCounters();
+}
+
+/** The flag / the responsible of letters changed in the letter opened. */
+function onMarked(ids: number[], marks: Partial<Email>) {
+    emails.value.data = emails.value.data.map((e) => (ids.includes(e.id) || e.thread_ids?.some((id) => ids.includes(id)) ? ({...e, ...marks}) : e));
+    fetchCounters();
+}
+
+/** The new letter was sent (or its draft deleted): the window closes. */
+function onComposeDone() {
+    compose.close();
+}
+
+// the window closed: what was written is in «Черновики» now (saved as the form closed)
+watch(() => compose.state.value, (open, was) => {
+    if (open || !was) return;
+    setTimeout(() => {
+        fetchDrafts();
+        if (filters.direction === "drafts") fetchEmails();
+    }, 800);
+});
+
+// «Группировать письма одной темы»: one row per conversation (the server groups: GET /emails?threads=true)
+const THREADS_KEY = "crm-mail-threads";
+const grouped = ref(typeof localStorage === "undefined" || localStorage.getItem(THREADS_KEY) !== "0");
+watch(grouped, (on) => {
+    try { localStorage.setItem(THREADS_KEY, on ? "1" : "0"); } catch { /* the choice lives for this page only */ }
+    selectedEmails.value = [];
+    if (currentPage.value !== 1) currentPage.value = 1; // its watcher loads the list
+    else fetchEmails();
+});
+
+/** The letters an action on the chosen rows is for: a conversation row stands for its letters of this list. */
+function idsOf(list: Email[]): number[] {
+    return [...new Set(list.flatMap((email) => email.thread_ids?.length ? email.thread_ids : [email.id]))];
+}
+
+function lettersWord(n: number) {
+    const last = n % 10;
+    const tens = n % 100;
+    if (last === 1 && tens !== 11) return "письмо";
+    if (last >= 2 && last <= 4 && (tens < 12 || tens > 14)) return "письма";
+    return "писем";
+}
+
+// the letter opened over the list: its place in the list, for the arrows (Ctrl + ← / →) and Esc
+const letterIndex = computed(() => {
+    const id = currentEmail.value?.id;
+    if (!id) return -1;
+    return emails.value.data.findIndex((email) => email.id === id || !!email.thread_ids?.includes(id));
+});
+
+function onNavigate(step: number) {
+    const next = emails.value.data[letterIndex.value + step];
+    if (letterIndex.value >= 0 && next) onEmailToggle(next);
+}
+
+function onLetterKey(e: KeyboardEvent) {
+    const target = e.target as HTMLElement | null;
+    // not while a field or the editor is typed in, nor under an open window
+    if (target?.closest?.("input, textarea, select, [contenteditable='true'], .ck-content") || document.querySelector("[role='dialog']")) return;
+    if (compose.state.value) {
+        if (e.key === "Escape") compose.close();
+        return;
+    }
+    if (!currentEmail.value) {
+        if (e.ctrlKey || e.metaKey || e.altKey) return;
+        if (e.code === "KeyN") {
+            e.preventDefault();
+            compose.open();
+        } else if (e.key === "/" || e.code === "Slash") {
+            e.preventDefault();
+            searchRef.value?.focus();
+        }
+        return;
+    }
+    if (e.key === "Escape") return onEmailToggle(undefined);
+    if (e.ctrlKey && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+        e.preventDefault();
+        onNavigate(e.key === "ArrowLeft" ? -1 : 1);
+    }
+}
+
+async function fetchDrafts() {
+    draftsLoading.value = true;
+    const result = await promiseResult(draftService.find<MailDraft[]>().exec());
+    draftsLoading.value = false;
+    if (result.ok) drafts.value = result.value ?? [];
+}
+
+async function fetchFolders() {
+    const result = await promiseResult(folderService.find<MailFolder[]>().exec());
+    if (result.ok) folders.value = result.value ?? [];
+}
+
+function draftStatus(item: MailDraft): string {
+    if (item.status === "scheduled") return `Уйдёт ${item.send_at ? new Date(item.send_at).toLocaleString("ru", {day: "numeric", month: "short", hour: "2-digit", minute: "2-digit"}) : ""}`;
+    if (item.status === "sending") return "Отправляется…";
+    if (item.status === "failed") return `Не отправлено: ${item.error ?? ""}`;
+    return "Черновик";
+}
+
+function draftSnippet(item: MailDraft): string {
+    return String(item.body ?? "").replace(/<[^>]*>/g, " ").replace(/&nbsp;/g, " ").replace(/\s+/g, " ").trim().slice(0, 160);
+}
+
+async function removeDraft(item: MailDraft) {
+    const result = await promiseResult(draftService.remove(item.id).exec());
+    if (!result.ok) return toast.show({message: result.error.message, type: "error", timeout: 4000});
+    drafts.value = drafts.value.filter((d) => d.id !== item.id);
+    toast.show({message: item.status === "scheduled" ? "Отправка отменена, письмо удалено" : "Черновик удалён", type: "success", timeout: 3000});
+}
+
+function openFolder(id: number) {
+    folderId.value = id;
+    if (filters.direction === "folder") {
+        selectedEmails.value = [];
+        fetchEmails();
+    } else {
+        filters.direction = "folder";
+    }
+}
+
+function startFolder(folder?: MailFolder) {
+    renamingFolder.value = !!folder;
+    folderName.value = folder?.name ?? "";
+    creatingFolder.value = true;
+}
+
+async function createFolder() {
+    const name = folderName.value.trim();
+    if (!name) return;
+    const result = renamingFolder.value && currentFolder.value
+        ? await promiseResult(folderService.patch<MailFolder>(currentFolder.value.id, {name}).exec())
+        : await promiseResult(folderService.create<MailFolder>({name}).exec());
+    if (!result.ok) return toast.show({message: result.error.message, type: "error", timeout: 4000});
+    creatingFolder.value = false;
+    folderName.value = "";
+    const wasRename = renamingFolder.value;
+    renamingFolder.value = false;
+    await fetchFolders();
+    if (!wasRename) toast.show({message: `Папка «${name}» создана: выберите письма и нажмите «В папку…»`, type: "success", timeout: 4000});
+}
+
+async function removeFolder(folder: MailFolder) {
+    if (!window.confirm(`Удалить папку «${folder.name}»? Письма останутся во «Входящих» и других папках.`)) return;
+    const result = await promiseResult(folderService.remove(folder.id).exec());
+    if (!result.ok) return toast.show({message: result.error.message, type: "error", timeout: 4000});
+    await fetchFolders();
+    folderId.value = null;
+    filters.direction = "incoming";
+}
+
+/** «В архив» / «Из архива» for the chosen letters. */
+async function setArchived(archived: boolean) {
+    const ids = idsOf(selectedEmails.value);
+    const results = await promiseResult(runWithId(
+        Promise.all(ids.map((id) => mailsService.patch(`${id}/${archived ? "archive" : "unarchive"}`, {}).exec())),
+        "archiveall",
+    ));
+    if (!results.ok) {
+        fetchEmails();
+        return toast.show({message: results.error.message, type: "error", timeout: 4000});
+    }
+    // a folder of the user's own shows its archived letters too
+    if (filters.direction !== "folder") emails.value.data = emails.value.data.filter((email) => !ids.includes(email.id));
+    selectedEmails.value = [];
+    toast.show({message: archived ? `В архиве: ${ids.length}` : `Вернулись из архива: ${ids.length}`, type: "success", timeout: 3000});
+}
+
+async function onBulkFolder(e: Event) {
+    const select = e.target as HTMLSelectElement;
+    const id = Number(select.value);
+    select.value = "";
+    if (!id) return;
+    const ids = idsOf(selectedEmails.value);
+    const result = await promiseResult(folderService.post(`${id}/letters`, {ids}).exec());
+    if (!result.ok) return toast.show({message: result.error.message, type: "error", timeout: 4000});
+    const name = folders.value.find((folder) => folder.id === id)?.name ?? "";
+    toast.show({message: `В папке «${name}»: ${ids.length}`, type: "success", timeout: 3000});
+    selectedEmails.value = [];
+    fetchFolders();
+    if (filters.direction === "folder" && folderId.value === id) fetchEmails();
+}
+
+async function removeFromFolder() {
+    if (!folderId.value) return;
+    const ids = idsOf(selectedEmails.value);
+    const result = await promiseResult(folderService.post(`${folderId.value}/letters/remove`, {ids}).exec());
+    if (!result.ok) return toast.show({message: result.error.message, type: "error", timeout: 4000});
+    emails.value.data = emails.value.data.filter((email) => !ids.includes(email.id));
+    selectedEmails.value = [];
+    fetchFolders();
+}
 const syncStatusService = useService("emails/sync-status", {auth: true});
 
 /**
@@ -755,6 +1201,37 @@ const dayFormat = new Intl.DateTimeFormat("ru", { day: "numeric", month: "short"
 const fullDateFormat = new Intl.DateTimeFormat("ru", { day: "2-digit", month: "2-digit", year: "numeric" });
 
 /** «14:05» today, «21 нояб.» this year, «21.11.2025» before. */
+const monthFormat = new Intl.DateTimeFormat("ru", { month: "long", year: "numeric" });
+
+/** The separator a letter stands under: «Сегодня», «Вчера», «На этой неделе», then its month. */
+function dayGroup(value?: string | null): string {
+    const date = value ? new Date(value) : null;
+    if (!date || Number.isNaN(date.getTime())) return "Без даты";
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    const day = new Date(date);
+    day.setHours(0, 0, 0, 0);
+    const days = Math.round((today.getTime() - day.getTime()) / 86400000);
+    if (days <= 0) return "Сегодня";
+    if (days === 1) return "Вчера";
+    if (days < 7) return "На этой неделе";
+    const month = monthFormat.format(date).replace(/\s*г\.?$/, "");
+    return month.charAt(0).toUpperCase() + month.slice(1);
+}
+
+const AVATAR_COLORS = ["#3b82f6", "#f97316", "#10b981", "#8b5cf6", "#ef4444", "#0ea5e9", "#eab308", "#ec4899"];
+
+function avatarInitial(email: Email): string {
+    return (whoOf(email).replace(/^[^\p{L}\p{N}]+/u, "")[0] ?? "?").toUpperCase();
+}
+
+/** One colour per correspondent, the same in the list and in the letter. */
+function avatarColor(email: Email): string {
+    let sum = 0;
+    for (const char of String((email.outgoing ? whoOf(email) : email.from) || whoOf(email)).toLowerCase()) sum = (sum * 31 + char.charCodeAt(0)) % 9973;
+    return AVATAR_COLORS[sum % AVATAR_COLORS.length];
+}
+
 function shortDate(value?: string | null): string {
     if (!value) return "";
     const date = new Date(value);
@@ -835,7 +1312,7 @@ async function openFromRoute() {
 }
 
 async function restore(emailId?: number) {
-    const ids = emailId ? [emailId] : selectedEmails.value.map((email) => email.id);
+    const ids = emailId ? [emailId] : idsOf(selectedEmails.value);
     const results = await promiseResult(runWithId(Promise.all(ids.map((id) => mailsService.patch(`${id}/restore`, {}).exec())) as any, emailId ? "restore" + emailId : "restoreall"));
     if (!results.ok) return toast.show({message: results.error.message, type: "error", timeout: 4000});
     emails.value.data = emails.value.data.filter((email) => !ids.includes(email.id));
@@ -844,7 +1321,7 @@ async function restore(emailId?: number) {
 }
 
 async function markAsNotSpam(emailId?: number) {
-    const ids = emailId ? [emailId] : selectedEmails.value.map((email) => email.id);
+    const ids = emailId ? [emailId] : idsOf(selectedEmails.value);
     const results = await promiseResult(runWithId(Promise.all(ids.map((id) => mailsService.patch(`${id}/not-spam`, {}).exec())) as any, emailId ? "notspam" + emailId : "notspamall"));
     if (!results.ok) return toast.show({message: results.error.message, type: "error", timeout: 4000});
     emails.value.data = emails.value.data.filter((email) => !ids.includes(email.id));
@@ -914,7 +1391,7 @@ function onPresetSelect(close: Function, e: Event) {
 
 
 async function onDelete() {
-    const promises = selectedEmails.value.map((email) => mailsService.remove(email.id).exec());
+    const promises = idsOf(selectedEmails.value).map((id) => mailsService.remove(id).exec());
     const result = await promiseResult(runWithId(Promise.all(promises) as any, "deleteall"));
     if (!result.ok) toast.show({message: result.error.message, type: "error", timeout: 4000});
     // deleted letters go to the Trash mailbox of the server: «Удалённые» shows them and brings them back
@@ -925,7 +1402,7 @@ async function onDelete() {
 
 /** «Прочитано» for this user only (a colleague in Cc keeps the letter unread for themselves). */
 async function markAsRead() {
-    const ids = selectedEmails.value.filter((email) => !email.read).map((email) => email.id);
+    const ids = idsOf(selectedEmails.value.filter((email) => !email.read));
     if (!ids.length) return;
     const result = await promiseResult(runWithId(mailsService.patch("read", { ids }).exec() as any, "read"));
     if (!result.ok) return toast.show({message: result.error.message, type: "error", timeout: 4000});
@@ -937,7 +1414,7 @@ async function markAsRead() {
 async function markAsSpam(emailId?: number) {
     let promises = [];
     if (emailId) promises.push(runWithId(mailsService.patch(`${emailId}/mark-as-spam`, {}).exec(), "spam" + emailId));
-    else promises = selectedEmails.value.map((email) => mailsService.patch(`${email.id}/mark-as-spam`, {}).exec());
+    else promises = idsOf(selectedEmails.value).map((id) => mailsService.patch(`${id}/mark-as-spam`, {}).exec());
     let results = await promiseResult(runWithId(Promise.all(promises), "spamall"));
     if (!results.ok) return toast.show({message: results.error.message, type: "error", timeout: 3000});
 
@@ -953,7 +1430,8 @@ async function markAsSpam(emailId?: number) {
 // live: mail fetched from the server or sent by others appears by itself
 useLive((changes) => { if (liveTouches(changes, "emails")) fetchEmails(); }, 1000);
 
-function fetchEmails(sync?: boolean) {
+/** The parameters of GET /emails for the folder, the filters and «Поиск» on screen. */
+function listQuery(): Record<string, any> {
     const outgoing = filters.direction === "outgoing";
     const isSpam = filters.direction === "spam";
     const query: Record<string, any> = {
@@ -962,15 +1440,22 @@ function fetchEmails(sync?: boolean) {
         limit: perPage.value,
         is_spam: isSpam,
     };
-    // «Удалённые»: every direction; the other folders by direction
+    // «Удалённые», «Архив», a folder of the user's own: both directions; the other folders by direction
     if (filters.direction === "deleted") query.deleted = true;
+    else if (filters.direction === "archive") query.archived = true;
+    else if (filters.direction === "folder") query.folder_id = folderId.value;
+    else if (filters.direction === "flagged") query.flagged = true;
+    else if (filters.direction === "mine") query.responsible = "me";
     else query.outgoing = outgoing;
+    if (grouped.value) query.threads = true;
+    if (search.value.trim()) query.search = search.value.trim().slice(0, 200);
+    if (filters.from.trim().length >= 2) query.from = filters.from.trim();
+    if (filters.subject.trim()) query.subject = filters.subject.trim();
 
     // «От клиентов» / «Неразобранные» of the inbox
-    if (filters.direction === "incoming" && clientTab.value !== "all") {
+    if (filters.direction === "incoming" && clientTab.value !== "all" && !search.value.trim()) {
         query.of_client = clientTab.value === "clients";
     }
-    if (filters.direction === "incoming") fetchUnsortedUnread();
 
     if (filters.stages.length) {
         query.stages = filters.stages.map((s) => s.id);
@@ -1001,6 +1486,14 @@ function fetchEmails(sync?: boolean) {
         query.email_to = filters.email_to.value;
     }
 
+    return query;
+}
+
+function fetchEmails(sync?: boolean) {
+    if (filters.direction === "drafts") return fetchDrafts();
+    const query = listQuery();
+    fetchCounters();
+    if (filters.direction === "incoming") fetchUnsortedUnread();
     if (!sync) return runEmails(mailsService.find(query).exec());
 
     // The sync endpoint answers with the refreshed list. If the mail server
@@ -1055,13 +1548,19 @@ watch(() => route.params.id, () => openFromRoute());
 
 onMounted(() => {
     runStages(stagesService.find().exec());
+    // /mails?folder=drafts | archive: opened on that folder (from the letter form, a link)
+    if (["drafts", "archive", "flagged", "mine", "outgoing", "spam", "deleted"].includes(String(route.query.folder))) filters.direction = route.query.folder as Direction;
     fetchEmails();
+    fetchFolders();
+    if (filters.direction !== "drafts") fetchDrafts();
     if (seesAllMail.value) fetchAgentEmails();
     openFromRoute();
     syncStatusService.find().exec().then((status: any) => { syncStatus.value = status; }).catch(() => undefined);
+    window.addEventListener("keydown", onLetterKey);
 });
 
 onUnmounted(() => {
+    window.removeEventListener("keydown", onLetterKey);
     document.documentElement.style.overflow = "auto";
 });
 

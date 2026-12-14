@@ -1,4 +1,5 @@
 import type { Email } from '~/types/mail';
+import { cleanLetterHtml } from '~/utils/letterDocument';
 import { sanitizeHtml } from '~/utils/sanitize';
 
 /**
@@ -89,6 +90,26 @@ export function letterView(email?: Partial<Email> | null): { html: boolean; main
         return { html: true, ...splitHtmlQuote(sanitizeHtml(body)) };
     }
     return { html: false, ...splitTextQuote(body) };
+}
+
+/**
+ * A letter for the letter page: HTML with its own design (shown by components/mail/MailBody.vue in a
+ * sandboxed frame) or text, its own part and the quote. The quote keeps the letter's <style> blocks.
+ */
+export function letterParts(email?: Partial<Email> | null): { html: boolean; main: string; quote: string } {
+    if (!email) return { html: false, main: '', quote: '' };
+    const body = email.body ?? '';
+    const source = email.html || (LOOKS_HTML.test(body) ? body : '');
+    if (!source) return { html: false, ...splitTextQuote(body) };
+    const clean = cleanLetterHtml(source);
+    const { main, quote } = splitHtmlQuote(clean);
+    if (!quote) return { html: true, main, quote: '' };
+    // a letter that is all quote (its CSS does not count as text): shown whole
+    if (!main.replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '').replace(/<[^>]*>|&nbsp;/g, '').trim()) {
+        return { html: true, main: clean, quote: '' };
+    }
+    const styles = (main.match(/<style\b[^>]*>[\s\S]*?<\/style>/gi) ?? []).join('');
+    return { html: true, main, quote: styles + quote };
 }
 
 /**

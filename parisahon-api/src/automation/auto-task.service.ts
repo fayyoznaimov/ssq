@@ -8,6 +8,7 @@ import { EventTypes } from '../events/event.entity';
 import { TaskEventDto } from '../events/dto/task.event.dto';
 import { NotificationGateWay } from '../gateway/notification.gateway';
 import { defaultTaskType } from '../task_type/default-task-type';
+import { User } from '../user/user.entity';
 
 /** Labels of the tasks the CRM creates by itself; the rules find their own tasks by these prefixes. */
 export const AUTO_NEXT_STEP = 'Авто: запланируйте следующий шаг по сделке';
@@ -21,6 +22,7 @@ export class AutoTaskService {
   constructor(
     @InjectRepository(Task) private tasks: Repository<Task>,
     @InjectRepository(Deal) private deals: Repository<Deal>,
+    @InjectRepository(User) private users: Repository<User>,
     private eventEmitter: EventEmitter2,
     private gateway: NotificationGateWay,
   ) {}
@@ -46,6 +48,38 @@ export class AutoTaskService {
     const saved = await this.tasks.save(task);
 
     const eventData: TaskEventDto = { task: saved, deal, originated_by: deal.agent };
+    this.eventEmitter.emit(EventTypes.NEW_TASK.toString(), eventData);
+    try {
+      this.gateway.sendNotification(JSON.stringify(saved));
+    } catch (error) {
+      this.logger.warn(`notification about task ${saved.id} failed: ${(error as Error).message}`);
+    }
+    return saved;
+  }
+
+  /**
+   * A task for a staff member (not a deal's responsible): «Нет ответа на письмо» of Mail. With the deal of the
+   * matter when there is one (its feed shows the task). null when the user is gone.
+   */
+  async createForUser(userId: number, label: string, dueAt: Date, dealId: number | null = null): Promise<Task | null> {
+    const user = await this.users.findOne({ where: { id: userId } });
+    if (!user) return null;
+    const deal = dealId ? await this.deals.findOne({ where: { id: dealId }, relations: ['company'] }) : null;
+
+    const task = new Task();
+    task.label = label.slice(0, 255);
+    task.agent = user;
+    task.created_by = user;
+    task.deal = deal ?? null;
+    task.company = deal?.company ?? null;
+    task.allDay = false;
+    task.type = await defaultTaskType(this.tasks.manager);
+    const now = new Date();
+    task.start_time = dueAt.getTime() < now.getTime() ? dueAt : now;
+    task.end_time = dueAt;
+    const saved = await this.tasks.save(task);
+
+    const eventData: TaskEventDto = { task: saved, deal: deal ?? null, originated_by: user };
     this.eventEmitter.emit(EventTypes.NEW_TASK.toString(), eventData);
     try {
       this.gateway.sendNotification(JSON.stringify(saved));

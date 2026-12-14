@@ -35,6 +35,21 @@ export type Email = {
     deals?: MailDeal[];
     // the contact / company of the sender, or of the recipients of a letter we sent
     client?: MailClient;
+    // the Bcc of a letter sent from the CRM (comma separated)
+    bcc?: string | null;
+    // «Архив»
+    archived?: boolean;
+    // the user's own folders the letter is in (one letter opened)
+    folders?: { id: number; name: string }[];
+    // the list by conversations (GET /emails?threads=true): the letters of the whole conversation, its letters
+    // in this list, unread while any of them is
+    thread_count?: number;
+    thread_ids?: number[];
+    thread_unread?: boolean;
+    // «Отмечено флажком» (the user's own), «Ответственный», «Напомнить, если не ответят» (the user's own reminder)
+    flagged?: boolean;
+    responsible?: { id: number; username: string } | null;
+    remind_at?: string | null;
     sanitized: {
         body: string;
         snippet: string;
@@ -100,3 +115,51 @@ export type Signature = {
     username: string;
     sign: string;
 }
+
+/** A file saved with a draft (it lies on the API's disk till the letter is sent). */
+export type DraftFile = {
+    id: string;
+    name: string;
+    size: number;
+    type: string;
+}
+
+/** «Черновики»: a draft, or a letter set to go later (status scheduled; failed: see error). */
+export type MailDraft = {
+    id: number;
+    transporter_id: number | null;
+    to: string[] | null;
+    cc: string[] | null;
+    bcc: string[] | null;
+    subject: string;
+    body: string;
+    deal_id: number | null;
+    reply_to_email_id: number | null;
+    forward_of_email_id: number | null;
+    forward_file_ids: number[] | null;
+    with_signature: boolean;
+    quote: boolean;
+    files: DraftFile[];
+    send_at: string | null;
+    status: 'draft' | 'scheduled' | 'sending' | 'failed';
+    remind_days?: number | null;
+    error: string | null;
+    created_at: string;
+    updated_at: string;
+}
+
+/** «Мои папки» */
+export type MailFolder = {
+    id: number;
+    name: string;
+    count: number;
+}
+
+
+/** GET /emails/counters: the numbers beside the folders */
+export type MailCounters = {
+    inbox: number;
+    spam: number;
+    flagged: number;
+    responsible: number;
+};

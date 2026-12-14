@@ -25,6 +25,9 @@ import { File } from '../file/file.entity';
 @Index('IDX_email_user', { synchronize: false })
 // the letters an employee sent (the mailbox): migration 1795724000000-key-indexes
 @Index('IDX_email_sent_by', { synchronize: false })
+// «Ответственный», «Напомнить, если не ответят»: migration 1795910000000-mail-ui (partial indexes)
+@Index('IDX_email_responsible', { synchronize: false })
+@Index('IDX_email_remind_at', { synchronize: false })
 @Entity()
 export class Email {
   @PrimaryGeneratedColumn()
@@ -161,6 +164,42 @@ export class Email {
    */
   @Column({ type: 'integer', default: 0 })
   mail_account: number;
+
+  /**
+   * The Bcc of a letter sent from the CRM (comma separated): the message carries no Bcc header, so the
+   * CRM keeps it for the sender to see. NULL for received letters.
+   */
+  @Column({ type: 'text', nullable: true })
+  bcc: string | null;
+
+  /**
+   * «Архив»: the letter is out of «Входящие» / «Отправленные» (moved to the Archive folder of its mail
+   * server when the server lets it, EMAIL_ARCHIVE_MAILBOX). «Вернуть» brings it back.
+   */
+  @Column({ type: 'boolean', default: false })
+  archived: boolean;
+
+  /** «Ответственный»: the staff member who answers the letter; they see it even when it is not theirs. */
+  @ManyToOne(() => User, { nullable: true, onDelete: 'SET NULL' })
+  @JoinColumn({ name: 'responsible_id', foreignKeyConstraintName: 'FK_email_responsible' })
+  responsible: User | null;
+
+  @Column({ type: 'integer', nullable: true })
+  responsible_id: number | null;
+
+  /**
+   * «Напомнить, если не ответят» (a letter we sent): at this time `remind_by` gets a task when no answer came;
+   * NULL once reminded, answered or never asked.
+   */
+  @Column({ type: TIME, nullable: true })
+  remind_at: Date | null;
+
+  @ManyToOne(() => User, { nullable: true, onDelete: 'SET NULL' })
+  @JoinColumn({ name: 'remind_by_id', foreignKeyConstraintName: 'FK_email_remind_by' })
+  remind_by: User | null;
+
+  @Column({ type: 'integer', nullable: true })
+  remind_by_id: number | null;
 
   @DeleteDateColumn({ name: 'deleted_at', type: TIME })
   deleted_at: Date;

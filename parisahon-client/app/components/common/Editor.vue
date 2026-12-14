@@ -9,19 +9,54 @@
             required
             v-model="subject"
         />
-        <ckeditor
-            :config="config"
-            :editor="ClassicEditor"
-            v-model="model"
-            :form="props.form"
-        />
+        <!-- files can be dropped onto the editor too -->
+        <div
+            class="relative"
+            @dragover.prevent="dragging = true"
+            @dragleave.prevent="dragging = false"
+            @drop.prevent="onDrop"
+        >
+            <ckeditor
+                :config="config"
+                :editor="ClassicEditor"
+                v-model="model"
+                :form="props.form"
+            />
+            <div
+                v-if="dragging"
+                class="pointer-events-none absolute inset-0 z-10 flex items-center justify-center rounded-md border-2 border-dashed border-primary-500 bg-primary-500/10 text-sm text-primary-700 dark:text-primary-200"
+            >
+                Отпустите, чтобы приложить файлы
+            </div>
+        </div>
         <span v-if="props.error" class="text-[0.65rem] text-rose-500 font-medium"> {{ props.error }} </span>
         <input :form="props.form" @change="onFileSelect" type="file" name="files" ref="fileInputRef" class="appearance-none opacity-0 h-0 w-0 absolute -z-10" multiple />
-        <ul class="flex gap-2 mt-2 ml-2 flex-wrap">
-            <li v-for="(file, i) of uploadedFiles" class="flex items-center gap-2 p-2 rounded-md w-full text-sm basis-44 bg-muted-50 dark:bg-muted-800">
+        <div class="flex flex-wrap items-center gap-2 px-2">
+            <button
+                type="button"
+                class="inline-flex items-center gap-1 rounded-md px-2 py-1 text-sm text-primary-600 hover:bg-primary-500/10 dark:text-primary-300"
+                @click="fileInputRef?.click()"
+            >
+                <Icon name="ph:paperclip" class="size-4" />
+                Прикрепить файл
+            </button>
+            <span class="text-xs text-muted-400">до {{ MAX_ATTACHMENTS_MB }} МБ вместе, можно перетащить в письмо</span>
+        </div>
+        <ul v-if="props.savedFiles.length || uploadedFiles.length" class="flex gap-2 ml-2 flex-wrap">
+            <!-- files saved with the draft (they lie on the server) -->
+            <li v-for="file of props.savedFiles" :key="file.id" class="flex items-center gap-2 p-2 rounded-md w-full text-sm basis-44 bg-muted-50 dark:bg-muted-800">
                 <Icon :name="getAttachmentIcon(file.name)" class="size-6 shrink-0" />
-                <div class="flex flex-col flex-1">
+                <div class="flex flex-col flex-1 min-w-0">
                     <span class="text-muted-900 line-clamp-1 dark:text-white">{{ file.name }}</span>
+                    <span class="text-[11px] text-muted-400">{{ megabytes(file.size) }} МБ</span>
+                </div>
+                <BaseButtonClose size="xs" color="danger" @click="() => emits('remove-saved', file.id)"/>
+            </li>
+            <li v-for="(file, i) of uploadedFiles" :key="file.name + i" class="flex items-center gap-2 p-2 rounded-md w-full text-sm basis-44 bg-muted-50 dark:bg-muted-800">
+                <Icon :name="getAttachmentIcon(file.name)" class="size-6 shrink-0" />
+                <div class="flex flex-col flex-1 min-w-0">
+                    <span class="text-muted-900 line-clamp-1 dark:text-white">{{ file.name }}</span>
+                    <span class="text-[11px] text-muted-400">{{ megabytes(file.size) }} МБ</span>
                 </div>
                 <BaseButtonClose size="xs" color="danger" @click="() => onFileDelete(i)"/>
             </li>
@@ -53,7 +88,7 @@ import {
 } from '@ckeditor/ckeditor5-ui';
 import { Collection } from '@ckeditor/ckeditor5-utils';
 
-import type { Signature, Template } from '~/types/mail';
+import type { DraftFile, Signature, Template } from '~/types/mail';
 import type { User } from '~/types/user';
 import { MAX_ATTACHMENTS_MB, megabytes } from '~/utils/mailView';
 
@@ -63,9 +98,17 @@ const uploadedFiles = ref<File[]>([]);
 const user = useState<User>('user');
 const subject = ref();
 const props = withDefaults(
-    defineProps<{form?: string, error?: string, withSubject?: boolean}>(), {
+    defineProps<{form?: string, error?: string, withSubject?: boolean, savedFiles?: DraftFile[]}>(), {
         withSubject: false,
+        savedFiles: () => [],
     });
+const emits = defineEmits<{
+    /** the files chosen changed (a draft saves them) */
+    (e: 'files-changed'): void;
+    /** a file saved with the draft is taken away */
+    (e: 'remove-saved', id: string): void;
+}>();
+const dragging = ref(false);
 
 const signatureService = useService('emails/signs', {auth: true});
 const templateService = useService('emails/templates', {auth: true});
@@ -84,11 +127,19 @@ function syncInput() {
 
 function onFileSelect(e: Event) {
     const target = e.target as HTMLInputElement;
-    const added = [...(target.files ?? [])];
-    if (!added.length) return;
+    addFiles([...(target.files ?? [])]);
+}
+
+function onDrop(e: DragEvent) {
+    dragging.value = false;
+    addFiles([...(e.dataTransfer?.files ?? [])]);
+}
+
+function addFiles(added: File[]) {
+    if (!added.length) return syncInput();
     const next = [...uploadedFiles.value, ...added];
-    const total = next.reduce((sum, file) => sum + file.size, 0);
-    if (next.length > MAX_FILES) {
+    const total = next.reduce((sum, file) => sum + file.size, 0) + props.savedFiles.reduce((sum, file) => sum + file.size, 0);
+    if (next.length + props.savedFiles.length > MAX_FILES) {
         toast.show({ message: `К письму можно приложить не больше ${MAX_FILES} файлов`, type: 'error', timeout: 5000 });
         return syncInput();
     }
@@ -102,12 +153,30 @@ function onFileSelect(e: Event) {
     }
     uploadedFiles.value = next;
     syncInput();
+    emits('files-changed');
 }
 
 function onFileDelete(idx: number) {
     uploadedFiles.value.splice(idx, 1);
     syncInput();
+    emits('files-changed');
 }
+
+/** The files chosen and not saved yet, taken out of the form (a draft saves them on the server). */
+function takeFiles(): File[] {
+    const files = [...uploadedFiles.value];
+    uploadedFiles.value = [];
+    syncInput();
+    return files;
+}
+
+/** Files that could not be saved come back into the form. */
+function putBack(files: File[]) {
+    uploadedFiles.value = [...files, ...uploadedFiles.value];
+    syncInput();
+}
+
+defineExpose({ takeFiles, putBack, files: uploadedFiles });
 
 // the form was sent and reset: its files are gone from the input, so from the list too
 function onFormReset() {

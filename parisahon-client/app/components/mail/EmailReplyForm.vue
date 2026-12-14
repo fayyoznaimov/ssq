@@ -32,6 +32,11 @@
                     <li class="flex items-center space-x-2 px-2.5 border-t border-t-muted-200 dark:border-t-muted-700">
                         <label class="text-muted-500 dark:text-muted-300" for="cc">Копия: </label>
                         <input id="cc" class="outline-none py-2 text-muted-900 w-full bg-transparent dark:text-white" name="cc[]" placeholder="адреса через запятую" />
+                        <button v-if="!showBcc" type="button" class="shrink-0 text-xs text-primary-600 hover:underline dark:text-primary-300" @click="showBcc = true">Скрытая копия</button>
+                    </li>
+                    <li v-if="showBcc" class="flex items-center space-x-2 px-2.5 border-t border-t-muted-200 dark:border-t-muted-700">
+                        <label class="text-muted-500 dark:text-muted-300 shrink-0" for="bcc" title="Получатели скрытой копии не видны другим">Скрытая копия: </label>
+                        <input id="bcc" class="outline-none py-2 text-muted-900 w-full bg-transparent dark:text-white" name="bcc[]" placeholder="адреса через запятую" />
                     </li>
                     <li class="flex items-center space-x-2 px-2.5 border-t border-t-muted-200 dark:border-t-muted-700">
                         <label class="text-muted-500 dark:text-muted-300" for="subject">Тема: </label>
@@ -73,6 +78,8 @@ import MailAssistant from '~/components/mail/MailAssistant.vue';
 import SignaturePreview from '~/components/mail/SignaturePreview.vue';
 import type { Template, Transporter } from '~/types/mail';
 
+// «Скрытая копия»: shown when asked for
+const showBcc = ref(false);
 const detailsRef = ref();
 const body = defineModel('body', {default: ''})
 const subject = defineModel('subject', {default: ''})
@@ -118,6 +125,7 @@ async function onSend(e: Event) {
     const formData = new FormData(target);
     const cc = formData.get('cc[]');
     if (!cc) formData.delete('cc[]');
+    if (!String(formData.get('bcc[]') ?? '').trim()) formData.delete('bcc[]');
     if (!formData.get('transporter_id')) formData.delete('transporter_id');
     formData.append('body', body.value);
     formData.append('with_signature', withSignature.value ? 'true' : 'false');

@@ -338,6 +338,7 @@ export class MailSyncService implements OnModuleInit, OnModuleDestroy {
         try {
           const parsed = await simpleParser(message.source);
           let html = typeof parsed.html === 'string' ? noNul(parsed.html) : '';
+          if (html.length > MAX_HTML) html = withCidLinks(html, parsed.attachments);
           if (html.length > MAX_HTML) html = html.replace(/(\ssrc\s*=\s*)(["'])data:[^"']*\2/gi, '$1$2$2');
           if (html.length > MAX_HTML) html = '';
           const body = bodyOf(parsed.text, html || null);
@@ -451,6 +452,8 @@ export class MailSyncService implements OnModuleInit, OnModuleDestroy {
     // HTML as it came (cleaned by the client when shown); embedded images go when it is too big
     let html = typeof parsed.html === 'string' ? noNul(parsed.html) : null;
     let imagesInHtml = !!html;
+    // too big with its pictures in it: they go back to cid: links (the letter page reads them from the mail server)
+    if (html && html.length > MAX_HTML) html = withCidLinks(html, parsed.attachments);
     if (html && html.length > MAX_HTML) {
       html = html.replace(/(\ssrc\s*=\s*)(["'])data:[^"']*\2/gi, '$1$2$2');
       imagesInHtml = false;
@@ -928,6 +931,27 @@ function addresses<T extends EmailTo | EmailCc>(
  * makes the text of an HTML-only letter itself and glues table cells together («50x9030012 500 сум»):
  * when the text part is the HTML's words without the separators, the HTML's text is taken.
  */
+/**
+ * The pictures of a letter that the mail parser put into its HTML (data: URLs, mailparser replaces the
+ * cid: links) back as cid: links: a letter with big photos keeps its HTML small and its pictures.
+ */
+export function withCidLinks(html: string, attachments: { cid?: string; content?: Buffer }[] | undefined): string {
+  let out = html;
+  for (const attachment of attachments ?? []) {
+    const cid = String(attachment.cid ?? '').replace(/^<|>$/g, '').trim();
+    if (!cid || !attachment.content?.length || /["'\s]/.test(cid)) continue;
+    const marker = `;base64,${attachment.content.toString('base64')}`;
+    let at = out.indexOf(marker);
+    while (at >= 0) {
+      const start = out.lastIndexOf('data:', at);
+      if (start < 0 || at - start > 120) break;
+      out = out.slice(0, start) + `cid:${cid}` + out.slice(at + marker.length);
+      at = out.indexOf(marker, start);
+    }
+  }
+  return out;
+}
+
 export function bodyOf(text: string | null | undefined, html: string | null | undefined): string {
   const plain = noNul(String(text ?? ''));
   if (!html) return plain;
