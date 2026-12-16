@@ -229,7 +229,7 @@
                         :title="item.next_task.label"
                     >
                         <span class="truncate">{{ item.next_task.label }}</span>
-                        <span class="shrink-0 text-xs opacity-70">{{ dueText(item.next_task.start_time) }}</span>
+                        <span class="shrink-0 text-xs opacity-70" :title="dueText(item.next_task.start_time)">{{ dueShort(item.next_task.start_time) }}</span>
                     </span>
                     <button
                         v-else
@@ -413,7 +413,8 @@ const { data: trash, run: runTrash, isLoading: trashLoading } = useAsync<Paginat
 const toCard = (value: Company) => ({name: 'lists-companies-id', params: {id: value.id}});
 
 const QUIET_DAYS = computed(() => counters.value?.no_contact_days ?? 30);
-// The table must fit its box without a side scroll from a 1440 px screen: there the seven working columns take
+// The table must fit its box without a side scroll from a 1366 px screen (below FIT the caps get shorter, see
+// below); at 1440 px the seven working columns take
 // FIT px with the shortest caps of the long cells (the name with the place, the manager, the task), a contact of
 // today shown as its time alone («12:40», as in a mailbox) and the sum of the deals in short («11,3 тыс.»). A wider
 // box first gets the word «сегодня» and the whole sums back (WORDS px), then gives its spare room to the caps (in
@@ -423,7 +424,19 @@ const { width: boxWidth } = useElementSize(listBox);
 const FIT = 1120;
 const WORDS = 100;
 const caps = computed(() => {
-    const room = Math.max(0, (boxWidth.value || 0) - FIT);
+    const box = boxWidth.value || 0;
+    // a 1366 px screen (a box of about 1050 px): the long cells give up to 80 px more, so that «Сделки»
+    // is in view next to the buttons of the row (a phone shows cards: nothing to give there)
+    if (box >= 768 && box < FIT) {
+        const short = Math.min(80, Math.ceil((FIT - box) / 10) * 10 + 10);
+        return {
+            name: 190 - Math.round(short * 0.4),
+            task: 180 - Math.round(short * 0.4),
+            agent: 100 - Math.round(short * 0.2),
+            tight: true,
+        };
+    }
+    const room = Math.max(0, box - FIT);
     const tight = room < WORDS;
     const spare = Math.floor((tight ? room : room - WORDS) / 10) * 10;
     return {
@@ -433,6 +446,14 @@ const caps = computed(() => {
         tight,
     };
 });
+
+// while the caps are tight (up to about 1540 px) the day of the task is short, so that its name shows:
+// «проср. 2 дн.» (the red says it too),
+// a task of today as its time alone («16:00»), as the last contact
+function dueShort(iso: string) {
+    const text = dueText(iso);
+    return caps.value.tight ? text.replace(/^просрочена,? /, 'проср. ').replace(/^сегодня /, '') : text;
+}
 
 const SHORT_SUM = new Intl.NumberFormat('ru-RU', { notation: 'compact', maximumFractionDigits: 1 });
 const WHOLE_SUM = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 2 });
