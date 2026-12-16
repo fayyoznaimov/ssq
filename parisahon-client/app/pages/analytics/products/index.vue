@@ -2,10 +2,11 @@
     <div class="flex flex-col gap-8">
         <div class="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center sm:gap-4">
             <div>
-                <h1 class="text-xl">Аналитика по товарам</h1>
-                <h2 class="text-sm text-gray-500">Товары в сделках, созданных за период (удалённые сделки не считаются)</h2>
+                <h1 class="text-xl text-muted-800 dark:text-white">Аналитика по товарам</h1>
+                <h2 class="text-sm text-muted-500 dark:text-muted-400">Товары в сделках, созданных за период (удалённые сделки не считаются)</h2>
             </div>
             <PeriodPicker v-model="period" />
+            <ExportButton name="Аналитика по товарам" :columns="columns" :rows="stats.data" :period="period" />
         </div>
         <div class="relative overflow-x-auto">
             <BaseTable
@@ -36,6 +37,7 @@ import { onMounted, watch } from 'vue';
 
 import BaseTable from '~/components/common/BaseTable.vue';
 import PeriodPicker from '~/components/analytics/PeriodPicker.vue';
+import ExportButton from '~/components/analytics/ExportButton.vue';
 import {type Column} from '~/components/common/types';
 import { useAsync } from '~/composables/useAsync';
 import {type PaginatedResponse} from '~/types/generics';
@@ -67,7 +69,7 @@ const { data: stats, isLoading, run } = useAsync<PaginatedResponse<ProductStat>>
 
 const sortBy = ref<Record<string, any>>({});
 // all time unless a period was chosen here or in another report
-const { period, params: periodParams } = useReportPeriod('all');
+const { period, params: periodParams } = useReportPeriod('month');
 const columns = ref<Column[]>([
     {
         label: 'Имя',

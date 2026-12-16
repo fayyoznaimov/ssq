@@ -30,18 +30,20 @@
                     <!--  GENERAL  -->
                     <section
                         v-if="activeValue === 'general'"
-                        class="max-w-sm flex flex-col gap-3"
+                        class="card-fields"
+                        data-card-fields
                     >
                         <!-- a new company starts from a photo; a saved one has it a click away -->
                         <CardRecognition
                             v-if="isAdd || showRecognition"
+                            class="col-span-full"
                             :company-id="company.id"
                             @recognized="onRecognized"
                         />
                         <button
                             v-else
                             type="button"
-                            class="self-start inline-flex items-center gap-1 text-xs text-muted-500 underline underline-offset-2 hover:text-primary-500 dark:text-muted-400"
+                            class="col-span-full justify-self-start inline-flex items-center gap-1 text-xs text-muted-500 underline underline-offset-2 hover:text-primary-500 dark:text-muted-400"
                             @click="showRecognition = true"
                         >
                             <Icon
@@ -51,6 +53,7 @@
                         </button>
                         <BaseInput
                             v-model="company.name"
+                            :classes="{ wrapper: 'col-span-full' }"
                             type="text"
                             label="Название компании*"
                             name="name"
@@ -61,6 +64,9 @@
                             :error="errors.name || recognitionWarning('name')"
                             @input="(e: Event) => onChange('name', (e.target as HTMLInputElement).value)"
                         />
+                        <!-- the phone and the e-mail: side by side in a wide panel, one under the other in a narrow one -->
+                        <div class="card-pair col-span-full">
+                        <div class="min-w-0">
                         <BaseInput
                             v-model="company.phone"
                             type="text"
@@ -72,7 +78,9 @@
                             :error="errors.phone || recognitionWarning('phone')"
                             @input="(e: Event) => onChange('phone', (e.target as HTMLInputElement).value)"
                         />
-                        <p v-if="company.phone_from_contact" class="-mt-2 text-xs text-muted-500">Телефон основного контакта ({{ company.phone_from_contact }}); сохранится как телефон компании.</p>
+                        <p v-if="company.phone_from_contact" class="mt-1 text-xs text-muted-500">Телефон основного контакта ({{ company.phone_from_contact }}); сохранится как телефон компании.</p>
+                        </div>
+                        <div class="min-w-0">
                         <BaseInput
                             v-model="company.email"
                             type="email"
@@ -84,10 +92,13 @@
                             :error="errors.email || recognitionWarning('email')"
                             @input="(e: Event) => onChange('email', (e.target as HTMLInputElement).value)"
                         />
-                        <p v-if="company.email_from_contact" class="-mt-2 text-xs text-muted-500">Почта основного контакта ({{ company.email_from_contact }}); сохранится как почта компании.</p>
+                        <p v-if="company.email_from_contact" class="mt-1 text-xs text-muted-500">Почта основного контакта ({{ company.email_from_contact }}); сохранится как почта компании.</p>
+                        </div>
+                        </div>
                         <!-- mounted with the loaded company: it asks only when a field is changed -->
                         <SimilarClients
                             v-if="isAdd || company.id"
+                            class="col-span-full"
                             :name="company.name"
                             :phone="company.phone"
                             :email="company.email"
@@ -99,7 +110,7 @@
                              in Настройки → Поля карточек. -->
                         <ul
                             v-if="company.fillers?.length"
-                            class="flex flex-col gap-3"
+                            class="card-fields col-span-full"
                             data-fields
                         >
                             <li
@@ -124,7 +135,7 @@
                         </ul>
                         <div
                             v-if="emptyFieldCount || isAdmin"
-                            class="flex flex-wrap items-center justify-between gap-2"
+                            class="col-span-full flex flex-wrap items-center justify-between gap-2"
                         >
                             <MoreFieldsToggle
                                 :expanded="fieldsExpanded"
@@ -143,19 +154,36 @@
                                 /> Настроить поля
                             </NuxtLink>
                         </div>
-                        <BaseCheckbox
-                            v-model="company.is_old"
-                            rounded="sm"
-                            label="Старый клиент"
-                            name="is_old"
-                        />
+                        <div class="col-span-full">
+                            <BaseCheckbox
+                                v-model="company.is_old"
+                                rounded="sm"
+                                label="Старый клиент"
+                                name="is_old"
+                            />
+                        </div>
+                        <!-- who leads the client: the lists, «Мои» and the rights go by it -->
+                        <div class="col-span-full flex flex-col gap-2" data-card-responsible>
+                            <ResponsibleSelect
+                                v-model="responsibleId"
+                                :current-name="(company as any).responsible?.username"
+                                @update:model-value="responsibleTouched = true"
+                            />
+                            <BaseCheckbox
+                                v-if="!isAdd && responsibleTouched && (company.users?.length ?? 0) > 0"
+                                v-model="responsibleWithContacts"
+                                rounded="sm"
+                                label="Передать и контакты компании"
+                                name="responsible_with_contacts"
+                            />
+                        </div>
                     </section>
                     <!--  REQUISITES: a tab of their own, optional; later they come from the 1С accounting -->
                     <section
                         v-if="activeValue === 'requisites'"
-                        class="max-w-sm flex flex-col gap-3"
+                        class="card-fields"
                     >
-                        <p class="text-xs text-muted-500">
+                        <p class="col-span-full text-xs text-muted-500">
                             Реквизиты юрлица ({{ requisitesSummary }}). Необязательные поля; планируется заполнять их из 1С-бухгалтерии.
                             Распознавание карточки предприятия на вкладке «Общее» заполняет их тоже.
                         </p>
@@ -197,14 +225,17 @@
                 </template>
             </BaseTabs>
 
-            <!--  ACTIONS: «Сохранить» first; «Удалить» apart, small, and it asks  -->
-            <div class="flex flex-col gap-2 mt-10 mb-4">
-                <Can
-                    v-if="!companyLoading"
-                    :I="company.id ? 'update' : 'create'"
-                    a="Company"
-                >
+            <!--  ACTIONS: «Сохранить» always in view (it sticks to the bottom of the panel while the form scrolls);
+                  «Удалить» apart at the very end, small, and it asks  -->
+            <Can
+                v-if="!companyLoading"
+                :I="company.id ? 'update' : 'create'"
+                a="Company"
+            >
+                <!-- the colour of the page under it (the layout): the fields scroll behind the button -->
+                <div class="sticky bottom-0 z-10 mt-6 flex bg-muted-100 py-2 dark:bg-muted-900" data-card-save>
                     <BaseButton
+                        class="w-full"
                         color="primary"
                         variant="solid"
                         type="submit"
@@ -213,14 +244,16 @@
                     >
                         {{ isAdd ? "Добавить компанию" : "Сохранить компанию" }}
                     </BaseButton>
-                </Can>
+                </div>
+            </Can>
+            <div class="flex flex-col gap-2 mb-4">
                 <Can
                     I="delete"
                     a="Company"
                 >
                     <div
                         v-if="company.id"
-                        class="mt-6 flex justify-end border-t border-muted-200 pt-4 dark:border-muted-700"
+                        class="mt-4 flex justify-end border-t border-muted-200 pt-4 dark:border-muted-700"
                     >
                         <BaseButton
                             size="sm"
@@ -256,6 +289,8 @@
                 :class="isAdd ? '' : 'order-1 lg:order-none'"
             />
         </div>
+        <!-- «Задача» of the head: the task window with this company chosen -->
+        <TaskModal v-if="!isAdd" id="CompanyCardTaskModal" @save="loadCompany" />
         <Confirmation
             id="DeleteCompanyConfirmation"
             title="Удалить компанию?"
@@ -282,7 +317,9 @@ import { useCardLayout, useEmptyFields } from "~/components/company/cardLayout";
 import MoreFieldsToggle from "~/components/company/MoreFieldsToggle.vue";
 import CompanySources from "~/components/company/CompanySources.vue";
 import CtrAgentForm from "~/components/company/CtrAgentForm.vue";
+import TaskModal from "~/components/task/TaskModal.vue";
 import BaseCheckbox from "~/components/form/BaseCheckbox.vue";
+import ResponsibleSelect from "~/components/common/ResponsibleSelect.vue";
 import { useAsync } from "~/composables/useAsync";
 import { type PageHeadLink, telHref, usePageHead } from "~/composables/usePageHead";
 import { useValidation } from "~/composables/useValidation";
@@ -362,6 +399,16 @@ const emptyFieldCount = computed(() => emptyCount((company.value.fillers ?? []).
     value: f.value,
     required: f.is_required,
 }))));
+
+// «Ответственный» of the card: sent only when changed; «Передать и контакты компании» is on by default
+const responsibleId = ref<number | null>(null);
+const responsibleTouched = ref(false);
+const responsibleWithContacts = ref(true);
+function applyResponsible() {
+    responsibleId.value = (company.value as any).responsible?.id ?? null;
+    responsibleTouched.value = false;
+    responsibleWithContacts.value = true;
+}
 
 const companyFillersDTO = computed(() => {
     return (company.value.fillers ?? []).filter((f) => String(f.value ?? "").trim());
@@ -513,6 +560,10 @@ async function onSubmit() {
                 // contacts taken off with the trash button: detached from the company
                 removed_user_ids: ctrAgentsStore.removedIds,
                 primary_contact_id: ctrAgentsStore.primaryContactId ?? null,
+                // «Ответственный» only when changed (and whether the contacts go along)
+                ...(responsibleTouched.value
+                    ? { responsible_id: responsibleId.value, responsible_with_contacts: responsibleWithContacts.value }
+                    : {}),
             })
             .exec();
     else
@@ -525,6 +576,7 @@ async function onSubmit() {
                 fillers: fillersCreate,
                 is_old,
                 users: getCtrAgentsDTO(),
+                responsible_id: responsibleId.value,
             })
             .exec();
 
@@ -604,6 +656,26 @@ const nextTaskText = computed(() => {
     return `${task.start_time ? shortDate(task.start_time) + " — " : ""}${task.label}`;
 });
 
+// a new task of the company: due tomorrow at 10:00 (as in the feed's composer), the company already chosen
+function newTaskData() {
+    const start = new Date();
+    start.setDate(start.getDate() + 1);
+    start.setHours(10, 0, 0, 0);
+    const end = new Date(start.getTime() + 30 * 60 * 1000);
+    return {
+        id: -1,
+        label: "",
+        result: null,
+        closed_at: "",
+        start_time: start.toISOString(),
+        start: start.toISOString(),
+        end_time: end.toISOString(),
+        end: end.toISOString(),
+        company: { id: company.value.id, name: company.value.name },
+        allDay: false,
+    };
+}
+
 useRecordTitle(computed(() => (isAdd ? null : company.value.name)), isAdd ? "Новая компания" : "Компания");
 // after the name in the toolbar: «Старый клиент · ведёт … · сделок нет»; on its right the phone, the e-mail
 // and the next task (the owner: «зачем это, сделай сверху» about a second header under the toolbar)
@@ -614,12 +686,29 @@ usePageHead(() => {
     const email = String(company.value.email ?? "").trim();
     if (phone) links.push({ key: "phone", icon: "ph:phone", label: phone, href: telHref(phone), title: "Позвонить" });
     if (email) links.push({ key: "email", icon: "ph:envelope", label: email, href: `mailto:${email}`, title: "Написать письмо" });
+    links.push({
+        key: "new-deal",
+        icon: "ph:handshake",
+        label: "Сделка",
+        to: `/deals/new?company=${company.value.id}`,
+        title: "Новая сделка с этой компанией",
+        compact: true,
+    });
+    links.push({
+        key: "new-task",
+        icon: "ph:calendar-plus",
+        label: "Задача",
+        modal: { id: "CompanyCardTaskModal", data: newTaskData() },
+        title: "Поставить задачу по этой компании",
+        compact: true,
+    });
     if (nextTaskText.value) links.push({ key: "task", icon: "ph:calendar-check", label: nextTaskText.value, title: "Ближайшая задача" });
     return { subtitle: headline.value, links };
 });
 
 async function loadCompany() {
     await runCompany(companiesService.get(route.params.id as string).exec());
+    applyResponsible();
     applyCtrAgents(company.value.users);
     ctrAgentsStore.primaryContactId = (company.value as any).primary_contact_id ?? null;
     applyCompanyFillers();
@@ -675,15 +764,18 @@ const user = useState<User>("user");
 // the admin gets a link «Настроить поля» under them
 const isAdmin = computed(() => user.value?.role === UserRole.Admin);
 
+// «Контакты 3», «Сделки 5»: how many there are, without opening the tab
+const withCount = (label: string, count?: number) => (count ? `${label} ${count}` : label);
+
 const tabs = computed(() => {
     const generalTabs = [
         { label: "Общее", value: "general", order: 1 },
         { label: "Реквизиты", value: "requisites", order: 2 },
-        { label: "Контакты", value: "contacts", order: 2.5 },
+        { label: withCount("Контакты", ctrAgentsStore.ctrAgents?.length), value: "contacts", order: 2.5 },
     ];
 
     if (!isAdd) {
-        generalTabs.push({ label: "Сделки", value: "deals", order: 2.7 });
+        generalTabs.push({ label: withCount("Сделки", summary.value?.deal_count), value: "deals", order: 2.7 });
         generalTabs.push({ label: "Файлы", value: "files", order: 3 });
         generalTabs.push({ label: "Звонки", value: "recordings", order: 4 });
         generalTabs.push({ label: "История", value: "history", order: 4.5 });
@@ -724,7 +816,10 @@ onMounted(async () => {
     if (isAdd) {
         $reset();
         addCtrAgent();
+        // a new client is led by the one who adds it (another employee can be picked)
+        responsibleId.value = user.value && user.value.role !== UserRole.CtrAgent ? user.value.id : null;
     } else {
+        applyResponsible();
         applyCtrAgents(company.value.users);
         ctrAgentsStore.primaryContactId = (company.value as any).primary_contact_id ?? null;
     }
@@ -741,6 +836,22 @@ definePageMeta({
 </script>
 
 <style scoped>
+/* the fields: two columns when the panel has room for them (from about 320 px: the usual third of a screen), else
+   one; the phone and the e-mail stand side by side only in a wide panel (an address does not fit half of a narrow
+   one). No container query: its containment would catch the windows (position: fixed) opened inside the form */
+.card-fields {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 9.5rem), 1fr));
+    gap: 0.75rem;
+    align-items: start;
+}
+.card-pair {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+    gap: 0.75rem;
+    align-items: start;
+}
+
 /* the tabs in one row that scrolls sideways (7 tabs wrapped into 3 rows in the narrow column) */
 .company-card :deep(.nui-tabs-inner) {
     flex-wrap: nowrap;

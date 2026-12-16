@@ -132,6 +132,8 @@ import type { Company, Group, User } from "~/types/user";
 // (a note, a task, a Telegram message to a contact or an e-mail).
 const props = defineProps<{
     company: Company;
+    // the feed of this company, where the page is not its card (the quick view next to the list)
+    companyId?: number | string;
 }>();
 const { company } = toRefs(props);
 
@@ -229,7 +231,8 @@ const task = ref<Partial<Task>>({
 });
 
 // /lists/companies/new: nothing to load until the company is saved
-const isNew = computed(() => !route.params.id || route.params.id === "new");
+const feedId = computed(() => String(props.companyId ?? route.params.id ?? ""));
+const isNew = computed(() => !feedId.value || feedId.value === "new");
 
 async function fetchEvents() {
     const query = {
@@ -244,7 +247,7 @@ async function fetchEvents() {
     return await promiseResult(
         runEventsAsync(
             companiesService
-                .get(`${route.params.id as string}/events`, query)
+                .get(`${feedId.value}/events`, query)
                 .exec()
         )
     );
@@ -255,7 +258,7 @@ useLive(async (changes) => {
     if (isNew.value || !liveTouches(changes, "events")) return;
     const result = await promiseResult(
         companiesService
-            .get(`${route.params.id as string}/events`, { sort: { id: -1 }, skip: 0, limit, ...historyQuery(historyFilters.value) })
+            .get(`${feedId.value}/events`, { sort: { id: -1 }, skip: 0, limit, ...historyQuery(historyFilters.value) })
             .exec()
     );
     if (result.ok) mergeNewestEvents(events.value.pages, result.value.data, currentUser.value?.id);

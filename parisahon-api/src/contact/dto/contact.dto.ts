@@ -23,8 +23,19 @@ export class ContactDto {
 
   type: ContactTypes;
 
-  // the responsible manager of the latest deal of the contact (company)
+  // who leads the contact (company): its «Ответственный», else the responsible of its latest deal
   agent?: { id: number; username: string } | null;
+
+  // «Ответственный» itself (null: nobody, the column shows who leads the deals)
+  responsible_id?: number | null;
+
+  // the deals of the contact (company)
+  deal_count?: number;
+
+  // «Посл. контакт»: the latest letter / message / call with the client, its channel and direction
+  last_contact_at?: Date | string | null;
+  last_contact_channel?: string | null;
+  last_contact_outgoing?: boolean | null;
 
   // «Последнее касание»: the latest event of the contact (company) or of its deals
   last_activity_at?: Date | string | null;

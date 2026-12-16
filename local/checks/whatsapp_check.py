@@ -3,6 +3,7 @@
     local/dev/check.sh whatsapp      (or: source local/dev/env.sh; python3 local/checks/whatsapp_check.py)
 Every row it creates is named AUDIT-wa-<run> (contacts, users, deals by its agents) and removed at the end.
 """
+import datetime
 import json
 import os
 import random
@@ -398,6 +399,52 @@ def main():
         st, _ = api("POST", "/messenger/ignored", {"phone": "12"}, A["token"])
         check("«Не клиент» with a number shorter than 9 digits -> 400", st == 400, st)
 
+        print("== a missed call (a call that rang out, `call`) and «Авто: перезвонить»")
+        # the service posts the missed-call message Baileys makes of <terminate reason="timeout"> with `call`
+        # (parisahon-whatsapp-service/src/message-map.js missedCallOf); AUTOPILOT=0 / AUTO_MISSED_CALL_TASK=0: history only
+        tasks_on = env_value("AUTOPILOT", "1") != "0" and env_value("AUTO_MISSED_CALL_TASK", "1") != "0"
+        now = datetime.datetime.now().astimezone()
+        ago = lambda minutes: (now - datetime.timedelta(minutes=minutes)).isoformat(timespec="seconds")  # noqa: E731
+        caller_digits = f"99894{random.randint(1000000, 9999999)}"
+        caller_chat = {"wa_id": f"{caller_digits}@s.whatsapp.net", "phone": "+" + caller_digits, "name": None}
+        caller_id = int(psql(f"insert into \"user\" (username, role, phone, wa_id) values ('{TAG} Звонящий', 'ctr_agent', "
+                             f"'+{caller_digits}', '{caller_digits}@s.whatsapp.net') returning id"))
+        r = incoming(A, f"WA{RUN}k1", "Salom, qo'ng'iroq qiling", chat=caller_chat, date=ago(30))
+        caller_deal = (r[1].get("deal_ids") or [None])[0]
+        check("a client the CRM knows writes to A: A's deal with the client",
+              r[1].get("status") == "saved" and r[1].get("contact_id") == caller_id and bool(caller_deal), r)
+        timeout = {"reason": "timeout", "video": False}
+        r = incoming(A, f"WA{RUN}call1", "", chat=caller_chat, call=timeout, date=ago(20))
+        check("the client's call rang out -> 201 saved, in the client's one open deal of A",
+              r[0] == 201 and r[1].get("status") == "saved" and r[1].get("deal_ids") == [caller_deal], r)
+        row = psql(f"select type, outgoing, user_id, target_user_id, deal_id, contact_id, after_state->>'missed', after_state->>'message' "
+                   f"from event where external_id = 'WA{RUN}call1'")
+        check("history: a WhatsApp call (type 19) from the client to A, missed, in the deal and on the client",
+              row == f"19|f|{caller_id}|{A['id']}|{caller_deal}|{caller_id}|true|Пропущенный звонок в WhatsApp", row)
+        task_sql = f"from task where ctr_agent_id = {caller_id} and label like 'Авто: перезвонить%'"
+        row = psql(f"select count(*), max(agent_id), max(deal_id), bool_and(closed_at is null), "
+                   f"bool_and(label like 'Авто: перезвонить: {TAG} Звонящий (пропущенный звонок в WhatsApp, %)') {task_sql}")
+        check("one task «Авто: перезвонить: <клиент> (пропущенный звонок в WhatsApp, <время>)» for A, in the deal"
+              + ("" if tasks_on else " -- switched off in the env: none"),
+              row == (f"1|{A['id']}|{caller_deal}|t|t" if tasks_on else "0||||"), (r, row))
+        r = incoming(A, f"WA{RUN}call1", "", chat=caller_chat, call=timeout, date=ago(20))
+        n = psql(f"select count(*) from event where external_id = 'WA{RUN}call1'")
+        check("the same call delivered again -> duplicate, one history entry", r[1].get("status") == "duplicate" and n == "1", (r, n))
+        r = incoming(A, f"WA{RUN}call2", "", chat=caller_chat, call={"reason": "timeout", "video": True}, date=ago(15))
+        t = psql(f"select count(*) {task_sql}")
+        check("another missed call while the task is open -> in the history, no second task",
+              r[1].get("status") == "saved" and not r[1].get("task_id") and t == ("1" if tasks_on else "0"), (r, t))
+        r = incoming(A, f"WA{RUN}k2", "Kechirasiz, hozir qo'ng'iroq qilaman", outgoing=True, chat=caller_chat, date=ago(10))
+        row = psql(f"select count(*) filter (where closed_at is null), coalesce(max(result), '') {task_sql}")
+        check("A writes to the client afterwards -> the task closed itself", r[1].get("status") == "saved"
+              and row == ("0|Клиенту перезвонили или написали" if tasks_on else "0|"), (r, row))
+        stranger_digits = f"99895{random.randint(1000000, 9999999)}"
+        r = incoming(A, f"WA{RUN}call3", "", chat={"wa_id": f"{stranger_digits}@s.whatsapp.net", "phone": "+" + stranger_digits, "name": None},
+                     call=timeout, date=ago(5))
+        n = psql(f"select count(*) from \"user\" where wa_id = '{stranger_digits}@s.whatsapp.net'")
+        check("a missed call of somebody who is not in the CRM -> ignored (unknown_caller), no contact",
+              r[1].get("status") == "ignored" and r[1].get("reason") == "unknown_caller" and n == "0", (r, n))
+
         print("== a manager who is not a staff user any more (WA-10)")
         st, _ = api("DELETE", f"/users/{C['id']}", token=admin)
         r = incoming(C, f"WA{RUN}c1", "Salom")
@@ -439,7 +486,8 @@ def main():
         ids = ",".join(str(u["id"]) for u in users.values()) or "0"
         contacts = f"select id from \"user\" where (username like '{TAG}%' or wa_id like '%@lid' and created_by in ({ids})) and role = 'ctr_agent'"
         deals = f"select id from deal where agent_id in ({ids})"
-        tasks = f"select id from task where deal_id in ({deals})"
+        # also tasks on a client's card without a deal and the managers' own tasks («Авто: перезвонить»)
+        tasks = f"select id from task where deal_id in ({deals}) or agent_id in ({ids}) or ctr_agent_id in (select id from _c)"
         psql(";".join([
             "begin",
             f"create temp table _c as {contacts}",

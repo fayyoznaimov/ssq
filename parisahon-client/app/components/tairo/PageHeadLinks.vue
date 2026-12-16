@@ -9,22 +9,23 @@
     >
         <div class="hidden min-w-0 items-center gap-x-4 lg:flex">
             <component
-                :is="link.href ? 'a' : 'span'"
+                :is="link.to ? NuxtLink : link.modal ? 'button' : link.href ? 'a' : 'span'"
                 v-for="link in links"
                 :key="link.key"
-                :href="link.href"
+                v-bind="link.to ? { to: link.to } : link.modal ? { type: 'button' } : link.href ? { href: link.href } : {}"
                 :target="link.external ? '_blank' : undefined"
                 :rel="link.external ? 'noopener' : undefined"
                 class="inline-flex min-w-0 max-w-[14rem] items-center gap-1 text-sm"
-                :class="link.href ? (link.color || 'text-primary-600 hover:underline dark:text-primary-300') : 'text-muted-600 dark:text-muted-300'"
+                :class="isAction(link) ? (link.color || 'text-primary-600 hover:underline dark:text-primary-300') : 'text-muted-600 dark:text-muted-300'"
                 :title="link.title || link.label"
                 :data-head-link="link.key"
+                @click="openModal(link)"
             >
                 <Icon
                     :name="link.icon"
                     class="size-4 shrink-0"
                 />
-                <span class="truncate">{{ link.label }}</span>
+                <span class="truncate" :class="link.compact && 'hidden 2xl:inline'">{{ link.label }}</span>
             </component>
         </div>
         <BaseDropdown
@@ -51,10 +52,12 @@
                 v-for="link in links"
                 :key="link.key"
                 :href="link.href"
+                :to="link.to"
                 :target="link.external ? '_blank' : undefined"
                 :rel="link.external ? 'noopener' : undefined"
                 :title="link.label"
                 :data-head-link="link.key"
+                @click="openModal(link)"
             >
                 <template #start>
                     <Icon
@@ -70,8 +73,16 @@
 <script setup lang="ts">
 import BaseDropdown from "~/components/base/BaseDropdown.vue";
 import BaseDropdownItem from "~/components/base/BaseDropdownItem.vue";
-import { usePageHeadState } from "~/composables/usePageHead";
+import { NuxtLink } from "#components";
+import { type PageHeadLink, usePageHeadState } from "~/composables/usePageHead";
+import { bus } from "~/constants";
 
 const head = usePageHeadState();
 const links = computed(() => head.value?.links ?? []);
+
+const isAction = (link: PageHeadLink) => !!(link.href || link.to || link.modal);
+
+function openModal(link: PageHeadLink) {
+    if (link.modal) bus.emit("modals.open", { id: link.modal.id, data: link.modal.data || {} });
+}
 </script>

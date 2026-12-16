@@ -20,6 +20,8 @@ export type Stage = {
     kind?: StageKind;
     // a system stage: cannot be deleted (can be renamed)
     is_system?: boolean;
+    // a deal of the stage with no event longer than this is «застряла»; null — the default (7), 0 — never
+    stuck_days?: number | string | null;
 }
 
 export type StageKind = 'new' | 'first_contact' | 'prepayment' | 'won' | 'lost' | 'work';

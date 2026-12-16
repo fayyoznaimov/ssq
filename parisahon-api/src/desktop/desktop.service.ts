@@ -8,6 +8,8 @@ import { AuthUser } from 'src/auth/auth.guard';
 import { periodBounds } from 'src/analytics/period';
 import { StageKind } from 'src/deal_stage/stage-kind';
 import { taskShownSql } from '../task/task-shown';
+import { lastActivitySql, stuckAfterSql } from '../deal/deal-pulse';
+import { ControlService } from '../analytics/control.service';
 
 const STAFF_ROLES = [RoleEnum.ADMIN, RoleEnum.MANAGER, RoleEnum.AGENT];
 
@@ -29,7 +31,10 @@ class Params {
 
 @Injectable()
 export class DesktopService {
-  constructor(private readonly dataSource: DataSource) {}
+  constructor(
+    private readonly dataSource: DataSource,
+    private readonly controlService: ControlService,
+  ) {}
 
   /**
    * The desktop (pages/index.vue). The period comes as plain dates and its last day counts in full
@@ -48,6 +53,10 @@ export class DesktopService {
    * "Mine" are the tasks assigned to the user or to the user's group, as in the task list ("Мои") and in
    * the bot. Picked users (user_ids): their tasks, deals, calls and files. Tasks of a deal in the trash
    * are not counted (they come back with the deal).
+   *   stuck_deals    — open deals where nothing happened longer than their stage allows (deal/deal-pulse.ts), now;
+   *                    the deals list «Застрявшие» shows the same deals; "mine": responsible
+   *   waiting_clients — clients waiting for an answer now longer than the norm («Ждут ответа сейчас» of
+   *                    «Контроль»), of the deals of the responsible users
    *   succesfull_deals — deals won (the stage of kind "won") and closed in the period, by the responsible
    *                    user: the reports count won deals the same way (analytics: by closed_at)
    * won_stage: the stage of kind "won" of the active pipeline (the card links to the deals list by it).
@@ -69,8 +78,16 @@ export class DesktopService {
           : { kind: 'all' };
     const period = periodBounds(query);
 
+    const taskStats = await this.taskStats(who, period.from_date, period.till_date);
+    try {
+      const agents = who.kind === 'all' ? null : who.kind === 'me' ? [who.id] : who.ids;
+      taskStats.waiting_clients = String(await this.controlService.waitingClientCount(agents));
+    } catch {
+      // the desktop still opens; the card shows nothing
+      taskStats.waiting_clients = null;
+    }
     return {
-      task_stats: await this.taskStats(who, period.from_date, period.till_date),
+      task_stats: taskStats,
       manager_stats: await this.managerStats(who, period.from_date, period.till_date),
       total_manager_stats: await this.totalManagerStats(who, period.from_date, period.till_date),
       file_stats: await this.fileStats(who, period.from_date, period.till_date),
@@ -116,6 +133,10 @@ export class DesktopService {
           WHERE a4.deleted_at IS NULL AND a4.closed_at IS NULL
             AND NOT EXISTS (SELECT 1 FROM task a5 WHERE a5.deal_id = a4.id AND a5.closed_at IS NULL)
             AND ${responsible('a4')}) AS deals_without_tasks,
+        (SELECT COUNT(*) FROM deal a12 JOIN deal_stage s12 ON s12.id = a12.stage_id
+          WHERE a12.deleted_at IS NULL AND ${stuckAfterSql('a12', 's12')} > 0
+            AND ${lastActivitySql('a12')} < now() - make_interval(days => (${stuckAfterSql('a12', 's12')})::int)
+            AND ${responsible('a12')}) AS stuck_deals,
         (SELECT COUNT(*) FROM event a11
           WHERE a11.type = 5 AND ${inPeriod('a11.created_at')} AND ${eventWho('a11', 'user_id')}
             AND NOT EXISTS (SELECT 1 FROM deal dd WHERE dd.id = a11.deal_id AND dd.deleted_at IS NOT NULL)) AS comments,

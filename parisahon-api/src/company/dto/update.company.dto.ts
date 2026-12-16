@@ -203,4 +203,15 @@ export class CreateCompanyFlatDto extends CompanyRequisitesDto {
   @IsOptional()
   @IsInt()
   primary_contact_id?: number | null;
+
+  // «Ответственный»: a live employee, null = nobody; not sent — unchanged
+  @IsOptional()
+  @ValidateIf((o) => o.responsible_id !== null)
+  @IsInt()
+  responsible_id?: number | null;
+
+  // with responsible_id: hand the company's contacts over too («и её контакты» in the card)
+  @IsOptional()
+  @IsBoolean()
+  responsible_with_contacts?: boolean;
 }

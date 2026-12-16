@@ -3,6 +3,8 @@ const props = withDefaults(
     defineProps<{
     shape?: 'straight' | 'rounded' | 'curved';
     localStorageKey: string;
+    // a CSS length: the rows scroll inside the box and the heading stays in view
+    maxHeight?: string;
   }>(),
     {
         shape: 'rounded',
@@ -58,7 +60,9 @@ onBeforeUnmount(() => resizeObserver?.disconnect());
             :class="[
                 props.shape === 'rounded' && 'rounded-md',
                 props.shape === 'curved' && 'rounded-xl',
+                props.maxHeight && 'overflow-y-auto',
             ]"
+            :style="props.maxHeight ? { maxHeight: props.maxHeight } : undefined"
             v-dragscroll="{ excluded: ['thead'] }"
             @scroll.passive="updateEdges"
         >
@@ -69,7 +73,10 @@ onBeforeUnmount(() => resizeObserver?.disconnect());
                         ref="tableRef"
                         v-bind="$attrs"
                     >
-                        <thead class="thead">
+                        <thead
+                            class="thead"
+                            :class="props.maxHeight && 'sticky top-0 z-20 shadow-[0_1px_0_0_rgb(226_232_240)] dark:shadow-[0_1px_0_0_rgb(51_65_85)]'"
+                        >
                             <tr>
                                 <slot name="header" :widths="widths"></slot>
                             </tr>

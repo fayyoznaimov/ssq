@@ -181,6 +181,7 @@ const EVENT_TITLES: Record<number, string> = {
     [DealEventType.NewTaskStatus]: 'Задача выполнена',
     [DealEventType.NewCallRecording]: 'Звонок',
     [DealEventType.NewTelegramCall]: 'Звонок в Telegram',
+    [DealEventType.NewWhatsAppCall]: 'Звонок в WhatsApp',
     [DealEventType.NewEmail]: 'Письмо',
     [DealEventType.NewFieldValue]: 'Новое значение поля',
     [DealEventType.NewUpdatedFieldValue]: 'Изменение поля',
@@ -291,7 +292,9 @@ export function eventView(item: AuditEventItem): AuditEventView {
         }
         case DealEventType.NewCallRecording:
         case DealEventType.NewTelegramCall:
-            view.after = durationOf(log.duration);
+        case DealEventType.NewWhatsAppCall:
+            // «Пропущенный звонок в Telegram» of the listeners, else the length of the call
+            view.after = (log.after_state?.missed ? short(log.after_state?.message) : '') || durationOf(log.duration);
             break;
         case EVENT_MOVED: {
             const to = data.to_deal;

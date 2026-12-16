@@ -54,6 +54,13 @@ export class AnalyticsController {
     });
   }
 
+  /** The overview of «Аналитика»: the main numbers of the period and of the period before (AnalyticsService.overview). */
+  @Get('/overview')
+  async fetchOverview(@Query() query: PeriodQueryDto): Promise<Record<string, any>> {
+    const { from, till } = monthOrPeriod(query);
+    return this.analyticsService.overview(from, till);
+  }
+
   @Get('/deals')
   async fetchOrderAnalytics(
     @Query() query: DealAnalyticsQuery,

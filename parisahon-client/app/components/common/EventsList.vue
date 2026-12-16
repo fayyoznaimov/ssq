@@ -113,10 +113,19 @@
                                         <span v-if="isOutgoing(e) && e.target_user && showAuthor(item.events, ei)">→ {{ personName(e.target_user) }}</span>
                                         <span :title="dateTimeOf(e.created_at)">{{ timeOf(e.created_at) }}</span>
                                         <span v-if="stateOf(e).edited" :title="stateOf(e).original_message ? 'было: ' + stateOf(e).original_message : undefined">(изменено)</span>
-                                        <MoveEventButton v-if="canMove(e) && e.type !== DealEventType.NewTelegramCall" :event="e" :deal-id="deal!.id" @moved="removeEvent(e.id)" />
+                                        <MoveEventButton v-if="canMove(e) && e.type !== DealEventType.NewTelegramCall && e.type !== DealEventType.NewWhatsAppCall" :event="e" :deal-id="deal!.id" @moved="removeEvent(e.id)" />
                                     </p>
-                                    <template v-if="e.type === DealEventType.NewTelegramCall">
-                                        <p class="mt-0.5 flex items-center gap-1 text-muted-800 dark:text-muted-100">
+                                    <template v-if="e.type === DealEventType.NewTelegramCall || e.type === DealEventType.NewWhatsAppCall">
+                                        <!-- a call the listeners saw: «Пропущенный звонок в Telegram» in red, the others as they are -->
+                                        <p v-if="e.after_state?.missed" class="mt-0.5 flex items-center gap-1 font-medium text-danger-600 dark:text-danger-400" data-missed-call>
+                                            <Icon name="ph:phone-x" class="size-4" />
+                                            {{ e.after_state?.message || 'Пропущенный звонок' }}
+                                        </p>
+                                        <p v-else-if="e.after_state?.message" class="mt-0.5 flex items-center gap-1 text-muted-800 dark:text-muted-100">
+                                            <Icon :name="isOutgoing(e) ? 'ph:phone-outgoing' : 'ph:phone-incoming'" class="size-4" />
+                                            {{ e.after_state.message }}
+                                        </p>
+                                        <p v-else class="mt-0.5 flex items-center gap-1 text-muted-800 dark:text-muted-100">
                                             <Icon :name="isOutgoing(e) ? 'ph:phone-outgoing' : 'ph:phone-incoming'" class="size-4" />
                                             {{ isOutgoing(e) ? 'Исходящий звонок' : 'Входящий звонок' }} в Telegram<template v-if="durationOf(e.duration)"> · {{ durationOf(e.duration) }}</template>
                                         </p>

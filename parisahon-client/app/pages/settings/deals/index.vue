@@ -128,6 +128,27 @@
                             </button>
                         </div>
                         <div class="w-full h-1" :style="{'backgroundColor': stage.color}"></div>
+                        <!-- Pipedrive's «rotting»: a deal of this stage with nothing happening longer than this is «застряла»;
+                             empty — the default (7 days), 0 — never; a closing stage (won, lost) never -->
+                        <label
+                            v-if="!stage.is_closing"
+                            class="flex items-center justify-center gap-1.5 px-3 pt-2 text-xs text-muted-500 dark:text-muted-400"
+                            title="Сделка на этом этапе без событий дольше этого срока помечается «Застряла». Пусто — 7 дней, 0 — не помечать."
+                            data-stage-stuck
+                        >
+                            Застревает через
+                            <input
+                                v-model="stage.stuck_days"
+                                type="number"
+                                min="0"
+                                max="365"
+                                placeholder="7"
+                                :disabled="!isAdmin"
+                                class="nui-focus h-6 w-12 rounded border border-muted-300 bg-white px-1 text-center text-xs text-muted-800 dark:border-muted-600 dark:bg-muted-800 dark:text-white"
+                            >
+                            дн
+                        </label>
+                        <input type="hidden" :name="'stage.' + stage.id + '.stuck_days'" :value="stage.stuck_days ?? ''">
                         <button v-if="!!stage.id && (isAdmin || stage.description)" class="font-alt whitespace-nowrap text-sm text-muted-800 dark:text-white p-4 text-center w-full underline hover:bg-muted-50 dark:hover:bg-muted-900" @click="() => openHintModal(stage)" type="button">
                             {{ stage.description ? "1 подсказка" : "Добавить подсказки" }}
                         </button>
@@ -565,13 +586,16 @@ async function onSave(formData: FormData): Promise<string[]> {
         const order = Number(formData.get(`stage.${id}.order`) || 0);
         const color = formData.get(`stage.${id}.color`);
         const description = formData.get(`stage.${id}.description`) || null;
+        // empty: the default of the server (DEAL_STUCK_DAYS, 7); a number 0..365
+        const stuckRaw = String(formData.get(`stage.${id}.stuck_days`) ?? '').trim();
+        const stuck_days = stuckRaw === '' ? null : Math.min(365, Math.max(0, Math.round(Number(stuckRaw) || 0)));
         const existing = stages.value.find((s: any) => s.id == id);
         if (status === 'new') newStages.push(
-            () => stagesService.create<Stage>({ name, order, description, color, collection_id: activeCollection.value?.id }).exec().then((result) => {
+            () => stagesService.create<Stage>({ name, order, description, color, stuck_days, collection_id: activeCollection.value?.id }).exec().then((result) => {
                 if (existing) existing.id = result.id;
             })
         );
-        else promises.push(stagesService.patch(id as string, { name, order, description, color, collection_id: activeCollection.value?.id }).exec());
+        else promises.push(stagesService.patch(id as string, { name, order, description, color, stuck_days, collection_id: activeCollection.value?.id }).exec());
     }
 
     await Promise.all(promises);

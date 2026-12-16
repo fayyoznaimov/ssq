@@ -62,6 +62,10 @@ export class DealStage {
   @Column({ type: 'varchar', length: 1000, nullable: true })
   description: string;
 
+  /** «Застряла»: days without anything happening in a deal of the stage; null — DEAL_STUCK_DAYS (7), 0 — never. */
+  @Column({ type: 'smallint', nullable: true })
+  stuck_days: number | null;
+
   @OneToMany(() => Trigger, (trigger) => trigger.deal_stage)
   triggers: Trigger[];
 

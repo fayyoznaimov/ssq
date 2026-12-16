@@ -38,6 +38,7 @@ import { Access } from '../auth/access';
 import { AuthUser } from '../auth/auth.guard';
 import { normalizeEmail, normalizePhone, phoneKey, phoneKeySql } from '../helper/phone';
 import { AuditJournal } from '../audit/audit-journal';
+import { checkResponsible, RESPONSIBLE_ROLES } from '../company/responsible';
 
 /** Staff accounts; ctr_agent rows are customer contacts. */
 export const STAFF_ROLES = [RoleEnum.ADMIN, RoleEnum.MANAGER, RoleEnum.AGENT];
@@ -77,12 +78,19 @@ export class UserService {
         'user_fillers.filler',
         'company',
         'group',
+        'responsible',
       ];
     }
     const user = await this.userRepository.findOne(options);
 
     if (!user) {
       throw new NotFoundException(`User with id ${id} does not exist!`);
+    }
+
+    // a contact's «Ответственный»: the name of a live employee only (not the whole staff record)
+    if (withRelations) {
+      const lead = user.responsible;
+      (user as any).responsible = lead && !lead.deleted_at ? { id: lead.id, username: lead.username } : null;
     }
 
     return user;
@@ -503,7 +511,7 @@ export class UserService {
     id: number,
     performerId: number,
     successorId?: number,
-  ): Promise<{ deals: number; tasks: number }> {
+  ): Promise<{ deals: number; tasks: number; clients: number }> {
     const user = await this.helperService.getById(User, id);
     const performer = await this.helperService.getById(User, performerId);
     const staff = user.role !== RoleEnum.CTR_AGENT;
@@ -548,8 +556,22 @@ export class UserService {
           ),
         );
       }
+      let clients = 0;
+      if (staff) {
+        // the clients the employee led («Ответственный»): to the successor, else nobody (the lists then show
+        // who leads their deals)
+        const next = successor?.id ?? null;
+        for (const table of ['company', 'user']) {
+          const rows = returnedRows(
+            await AuditJournal.around(manager, table, 't.responsible_id = $1', [user.id], () =>
+              manager.query(`UPDATE "${table}" SET responsible_id = $1 WHERE responsible_id = $2 RETURNING id`, [next, user.id]),
+            ),
+          );
+          clients += rows.length;
+        }
+      }
       await manager.update(User, { id: user.id }, { deleted_at: new Date(), deleted_by: { id: performer.id } as User });
-      return { deals: deals.map((row) => Number(row.id)), tasks: tasks.length };
+      return { deals: deals.map((row) => Number(row.id)), tasks: tasks.length, clients };
     });
 
     for (const dealId of moved.deals) {
@@ -566,7 +588,7 @@ export class UserService {
       this.eventEmitter.emit(SIGNED_OUT_EVENT, await signOutEverywhere(this.dataSource, user.id));
     }
 
-    return { deals: moved.deals.length, tasks: moved.tasks };
+    return { deals: moved.deals.length, tasks: moved.tasks, clients: moved.clients };
   }
 
   /**
@@ -655,9 +677,19 @@ export class UserService {
   ): Promise<User> {
     // a contact may have no company: it is attached later (or never)
     const company =
-      data.company_id != null ? await this.helperService.getById(Company, data.company_id) : null;
+      data.company_id != null ? await this.helperService.getById(Company, data.company_id, ['responsible']) : null;
     const phone = normalizePhone(data.phone);
     await this.assertPhoneIsFree(phone);
+    const author = await this.helperService.extractUserFromRequest(request);
+    // «Ответственный»: the chosen one (null — nobody), else the company's manager, else the author (an employee)
+    let responsible: { id: number } | null = null;
+    if (data.responsible_id !== undefined) {
+      responsible = await checkResponsible(this.dataSource, data.responsible_id);
+    } else if (company?.responsible && !company.responsible.deleted_at) {
+      responsible = { id: company.responsible.id };
+    } else if (author && RESPONSIBLE_ROLES.includes(author.role)) {
+      responsible = { id: author.id };
+    }
     const newCtrAgent = new User();
 
     newCtrAgent.username = data.username;
@@ -665,8 +697,8 @@ export class UserService {
     newCtrAgent.role = RoleEnum.CTR_AGENT;
     newCtrAgent.company = company;
     newCtrAgent.phone = phone;
-    newCtrAgent.created_by =
-      await this.helperService.extractUserFromRequest(request);
+    newCtrAgent.created_by = author;
+    newCtrAgent.responsible = responsible ? ({ id: responsible.id } as User) : null;
 
     if (data.tg_user_id) {
       newCtrAgent.tg_id = data.tg_user_id;
@@ -917,6 +949,19 @@ export class UserService {
       );
       ctrAgent.tg_id = data.tg_user_id;
       columns.tg_id = data.tg_user_id;
+    }
+
+    // «Ответственный»: who leads the contact (a live employee, null — nobody)
+    if (data.responsible_id !== undefined) {
+      const next = await checkResponsible(this.dataSource, data.responsible_id);
+      const [row] = await this.dataSource.query(
+        `SELECT r.id, r.username FROM "user" u JOIN "user" r ON r.id = u.responsible_id AND r.deleted_at IS NULL WHERE u.id = $1`,
+        [ctrAgent.id],
+      );
+      if ((next?.id ?? null) !== (row ? Number(row.id) : null)) {
+        updatedFields.push(new Field('responsible', next?.username ?? null, row?.username ?? null));
+        columns.responsible = next ? ({ id: next.id } as User) : null;
+      }
     }
 
     // the company: a move is a change of the client's company, so it is logged

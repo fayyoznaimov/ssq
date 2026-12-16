@@ -30,7 +30,7 @@ const route = useRoute();
 const status = computed(() => Number(route.query.status) || Status.All);
 const by = computed(() => Number(route.query.by) || By.Budget);
 const analyticsService = useService('analytics/deals', {auth: true});
-const { period, params: periodParams } = useReportPeriod('all');
+const { period, params: periodParams } = useReportPeriod('month');
 
 const {data: deals, run: runDeals, isLoading} = useAsync<DealStats>({
     stages: [],
@@ -67,6 +67,18 @@ function getPercent(stage: DealStats['stages'][0]) {
     return Math.min(100, Math.round((part / whole) * 100));
 }
 
+/**
+ * The funnel: how many deals of the period have been in the stage, now or before (the history of stages),
+ * and their share of all the deals of the period — «дошли до этапа» of amoCRM / Bitrix24.
+ */
+function reached(stage: DealStats['stages'][0]) {
+    return Math.max(Number(stage.reached_count ?? 0), Number(stage.deal_count) || 0);
+}
+const funnelBase = computed(() => Math.max(totals.value.count, ...sortedStages.value.map(reached), 0));
+function conversion(stage: DealStats['stages'][0]) {
+    return funnelBase.value ? Math.round((reached(stage) / funnelBase.value) * 100) : 0;
+}
+
 /** Minutes as people say it: «45 мин», «5 ч», «2 д»; no data — a dash. */
 function formatTime(minutes: number | string | null | undefined) {
     if (minutes === null || minutes === undefined || minutes === '') return '—';
@@ -86,7 +98,7 @@ onMounted(fetchStats);
 <template>
     <div class="flex flex-col gap-6">
         <div class="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center sm:gap-4">
-            <h1 class="text-xl">Анализ продаж</h1>
+            <h1 class="text-xl text-muted-800 dark:text-white">Анализ продаж</h1>
             <PeriodPicker v-model="period" />
         </div>
         <div class="flex flex-wrap justify-between gap-3">
@@ -114,13 +126,15 @@ onMounted(fetchStats);
                 </BaseButtonGroup>
             </div>
         </div>
-        <p class="text-sm text-muted-500 -mt-2">
-            Сделки активной воронки, созданные за период, — по этапу, на котором они сейчас (как в «Сводном отчёте»).
+        <p class="text-sm text-muted-500 dark:text-muted-400 -mt-2">
+            Сделки активной воронки, созданные за период, — по этапу, на котором они сейчас (как в «Сводном отчёте»);
+            «Дошли» — сколько из них побывали на этапе.
             Всего: {{ countOf(totals.count, 'сделка', 'сделки', 'сделок') }}, {{ formatSum(totals.budget) }}.
         </p>
 
         <div class="hidden lg:flex items-center gap-4 px-4 text-xs uppercase text-muted-400 font-semibold">
             <span class="w-64 shrink-0">Этап</span>
+            <span class="w-28 shrink-0 text-right" title="Сколько сделок периода побывали на этапе (сейчас или раньше) и их доля от всех сделок периода">Дошли</span>
             <span class="w-28 shrink-0 text-right" title="Сколько в среднем сделка была на этапе, прежде чем перейти дальше">Ср. время в этапе</span>
             <span class="flex-1">Доля {{ by === By.Budget ? 'бюджета' : 'сделок' }}</span>
         </div>
@@ -133,6 +147,9 @@ onMounted(fetchStats);
                         · {{ formatSum(stage.total_deal_budget) }}
                     </p>
                 </div>
+                <div class="text-sm text-muted-700 dark:text-muted-200 lg:w-28 lg:shrink-0 lg:text-right" data-stage-reached :title="`Побывали на этапе: ${reached(stage)} из ${funnelBase}`">
+                    <span class="lg:hidden text-muted-400">Дошли: </span>{{ reached(stage) }} <span class="text-muted-400">· {{ conversion(stage) }}%</span>
+                </div>
                 <div class="text-sm text-muted-600 dark:text-muted-300 lg:w-28 lg:shrink-0 lg:text-right" :title="stage.stage_time_count ? `по ${stage.stage_time_count} переходам` : 'ни одна сделка ещё не ушла с этапа'">
                     <span class="lg:hidden text-muted-400">Ср. время в этапе: </span>{{ formatTime(stage.average_time_in_stage) }}
                 </div>
@@ -140,7 +157,7 @@ onMounted(fetchStats);
                     <div class="h-6 flex-1 rounded-sm bg-muted-100 dark:bg-muted-800 overflow-hidden">
                         <div class="h-full transition-[width] duration-500" :style="{ width: getPercent(stage) + '%', 'background-color': stage.color || '#04574d' }"></div>
                     </div>
-                    <span class="w-12 shrink-0 text-right text-lg font-light">{{ getPercent(stage) }}%</span>
+                    <span class="w-12 shrink-0 text-right text-lg font-light text-muted-800 dark:text-white">{{ getPercent(stage) }}%</span>
                 </div>
             </li>
         </ul>

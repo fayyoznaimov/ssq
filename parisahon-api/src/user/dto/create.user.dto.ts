@@ -73,6 +73,11 @@ export class CreateUserDto extends LoginUserDto {
   @IsInt()
   company_id: number | null;
 
+  // a contact: «Ответственный» (a live employee); not sent — the company's, else the author; null — nobody
+  @ValidateIf((o) => o.role === RoleEnum.CTR_AGENT && o.responsible_id != null)
+  @IsInt()
+  responsible_id?: number | null;
+
   @ValidateIf((o) => ![RoleEnum.ADMIN, RoleEnum.CTR_AGENT].includes(o.role))
   @IsObject()
   @ValidateNested()

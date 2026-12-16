@@ -48,6 +48,8 @@ import { AuthUser } from '../auth/auth.guard';
 import { StageKind } from '../deal_stage/stage-kind';
 import { normalizeEmail, normalizePhone, phoneDigits, phoneKey, phoneKeySql } from '../helper/phone';
 import { AuditJournal } from '../audit/audit-journal';
+import { checkResponsible, RESPONSIBLE_ROLES } from './responsible';
+import { BulkClientDto } from './dto/bulk.client.dto';
 
 /**
  * The deals of every company: its own (deal.company_id) and those of its contacts — the same rule as
@@ -70,6 +72,46 @@ const PERIODS: Record<string, { trunc: string; step: string }> = {
   [CompareDealCountPeriod.QUARTER]: { trunc: 'quarter', step: '3 months' },
   [CompareDealCountPeriod.YEAR]: { trunc: 'year', step: '1 year' },
 };
+
+/** A contact with the client: a message, a letter or a call, either way («Последний контакт» of the list). */
+const CONTACT_TYPES = [
+  EventTypes.NEW_EMAIL,
+  EventTypes.NEW_SMS,
+  EventTypes.NEW_TELEGRAM_MESSAGE,
+  EventTypes.NEW_WHATSAPP_MESSAGE,
+  EventTypes.NEW_CALL_RECORDING,
+  EventTypes.NEW_TELEGRAM_CALL,
+  EventTypes.NEW_WHATSAPP_CALL,
+];
+
+const CONTACT_CHANNEL: Record<number, string> = {
+  [EventTypes.NEW_EMAIL]: 'email',
+  [EventTypes.NEW_SMS]: 'sms',
+  [EventTypes.NEW_TELEGRAM_MESSAGE]: 'telegram',
+  [EventTypes.NEW_WHATSAPP_MESSAGE]: 'whatsapp',
+  [EventTypes.NEW_CALL_RECORDING]: 'call',
+  [EventTypes.NEW_TELEGRAM_CALL]: 'call',
+  [EventTypes.NEW_WHATSAPP_CALL]: 'call',
+};
+
+/** «Нет контакта 30+ дней»: the quick filter of the list and its counter. */
+export const QUIET_DAYS = 30;
+
+/**
+ * SQL: who leads a company — the responsible of its latest open deal, else of its latest deal (the
+ * card says the same, cardSummary). Needs deal `d` and its responsible `a` in a query grouped by company.
+ */
+const LEAD_ORDER = `ORDER BY (d.closed_at IS NULL) DESC, d.created_at DESC`;
+const LEAD_ID = `(array_agg(a.id ${LEAD_ORDER}) FILTER (WHERE a.id IS NOT NULL))[1]`;
+const LEAD_NAME = `(array_agg(a.username ${LEAD_ORDER}) FILTER (WHERE a.id IS NOT NULL))[1]`;
+
+/**
+ * «Менеджер» of a company in the list and the counters: its «Ответственный» (company.responsible_id, a live
+ * employee joined as `rs`), else who leads its deals (st.agent_id / st.agent_name, LEAD_ID above).
+ */
+const MANAGER_ID = `COALESCE(rs.id, st.agent_id)`;
+const MANAGER_NAME = `CASE WHEN rs.id IS NOT NULL THEN rs.username ELSE st.agent_name END`;
+const JOIN_RESPONSIBLE = `LEFT JOIN "user" rs ON rs.id = c.responsible_id AND rs.deleted_at IS NULL`;
 
 /** A condition with named parameters (Access) put into raw SQL with $n parameters. */
 function bindNamed(sql: string, named: Record<string, any>, bind: (value: unknown) => string): string {
@@ -125,6 +167,9 @@ export class CompanyService {
         'created_at',
         'deal_count_this_period',
         'deal_count_previous_period',
+        'agent',
+        'last_contact_at',
+        'next_task_at',
       ],
     );
     const limit = this.helperService.normalizeLimit(query.limit);
@@ -163,6 +208,16 @@ export class CompanyService {
       where.push(query.had_deals_before.toLowerCase() === 'true' ? earlier : `NOT ${earlier}`);
     }
     if (query.no_deals === 'true') where.push('st.company_id IS NULL');
+    // who leads the client: its «Ответственный», else the responsible of its deals
+    if (query.agent === 'none') where.push(`${MANAGER_ID} IS NULL`);
+    else if (query.agent === 'me') where.push(requester ? `${MANAGER_ID} = ${bind(requester.sub)}` : 'FALSE');
+    else if (query.agent) where.push(`${MANAGER_ID} = ${bind(Number(query.agent))}`);
+    if (query.no_contact_days) {
+      where.push(
+        `(lc.created_at IS NULL OR lc.created_at < now() - make_interval(days => CAST(${bind(Number(query.no_contact_days))} AS int)))`,
+      );
+    }
+    const contactTypes = bind(CONTACT_TYPES);
     if (requester) {
       const scope = new Access(requester).companySql('c', 'view');
       if (scope.sql !== 'TRUE') where.push(bindNamed(scope.sql, scope.params, bind));
@@ -173,9 +228,14 @@ export class CompanyService {
       live_time_value: 'live_time_value',
       deal_count_this_period: 'deal_count_this_period',
       deal_count_previous_period: 'deal_count_previous_period',
+      agent: MANAGER_NAME,
+      last_contact_at: 'lc.created_at',
+      next_task_at: 'nt.start_time',
     };
     const orderBy = aggregate[sortBy] ?? `c.${sortBy}`;
     const direction = sortByType === 'DESC' ? 'DESC' : 'ASC';
+    // a company without a manager, a contact or a task goes last either way
+    const nulls = ['agent', 'last_contact_at', 'next_task_at'].includes(sortBy) ? ' NULLS LAST' : '';
 
     const sql = `
       WITH company_deal AS (${COMPANY_DEAL_PAIRS}),
@@ -187,13 +247,30 @@ export class CompanyService {
                COUNT(*) FILTER (WHERE d.created_at >= date_trunc(${trunc}, now()) - CAST(${step} AS interval)
                                   AND d.created_at < date_trunc(${trunc}, now())) AS deal_count_previous_period,
                bool_or(${periodSql}) AS in_period,
-               MIN(d.created_at) FILTER (WHERE ${periodSql}) AS first_in_period
+               MIN(d.created_at) FILTER (WHERE ${periodSql}) AS first_in_period,
+               ${LEAD_ID} AS agent_id,
+               ${LEAD_NAME} AS agent_name
           FROM company_deal cd
           JOIN deal d ON d.id = cd.deal_id
           LEFT JOIN deal_stage s ON s.id = d.stage_id
+          LEFT JOIN "user" a ON a.id = d.agent_id AND a.deleted_at IS NULL
          GROUP BY cd.company_id
+      ),
+      -- the nearest open task of every company: its own tasks and the tasks of its deals, in one pass over the open tasks
+      next_task AS (
+        SELECT DISTINCT ON (x.company_id) x.company_id, t.id, t.label, t.start_time
+          FROM (
+            SELECT t.company_id, t.id FROM task t WHERE t.closed_at IS NULL AND t.company_id IS NOT NULL
+            UNION
+            SELECT cd.company_id, t.id FROM task t JOIN company_deal cd ON cd.deal_id = t.deal_id WHERE t.closed_at IS NULL
+          ) x
+          JOIN task t ON t.id = x.id
+         ORDER BY x.company_id, t.start_time ASC NULLS LAST, t.id ASC
       )
       SELECT c.id,
+             ${MANAGER_ID} AS agent_id, ${MANAGER_NAME} AS agent_name, c.responsible_id,
+             lc.created_at AS last_contact_at, lc.type AS last_contact_type, lc.outgoing AS last_contact_outgoing,
+             nt.id AS next_task_id, nt.label AS next_task_label, nt.start_time AS next_task_at,
              COALESCE(st.deal_count, 0) AS deal_count,
              COALESCE(st.live_time_value, 0) AS live_time_value,
              COALESCE(st.deal_count_this_period, 0) AS deal_count_this_period,
@@ -201,8 +278,17 @@ export class CompanyService {
              COUNT(*) OVER () AS total_count
         FROM company c
         LEFT JOIN stats st ON st.company_id = c.id
+        ${JOIN_RESPONSIBLE}
+        LEFT JOIN LATERAL (
+          SELECT e.created_at, e.type, e.outgoing
+            FROM event e
+           WHERE e.company_id = c.id AND e.type = ANY(${contactTypes})
+           ORDER BY e.created_at DESC
+           LIMIT 1
+        ) lc ON TRUE
+        LEFT JOIN next_task nt ON nt.company_id = c.id
        WHERE ${where.join(' AND ')}
-       ORDER BY ${orderBy} ${direction}, c.id ${direction}
+       ORDER BY ${orderBy} ${direction}${nulls}, c.id ${direction}
        LIMIT ${bind(limit)} OFFSET ${bind(skip)}`;
 
     const rows: any[] = await this.dataSource.query(sql, params);
@@ -243,11 +329,123 @@ export class CompanyService {
         live_time_value: Number(row.live_time_value),
         deal_count_this_period: Number(row.deal_count_this_period),
         deal_count_previous_period: Number(row.deal_count_previous_period),
+        // who leads the client (its «Ответственный», else who leads its deals), the last message / letter /
+        // call with it, its nearest open task
+        agent: row.agent_id ? { id: Number(row.agent_id), username: row.agent_name } : null,
+        responsible_id: row.responsible_id ? Number(row.responsible_id) : null,
+        last_contact_at: row.last_contact_at ?? null,
+        last_contact_channel: row.last_contact_at ? CONTACT_CHANNEL[Number(row.last_contact_type)] ?? null : null,
+        last_contact_outgoing: row.last_contact_at ? !!row.last_contact_outgoing : null,
+        next_task: row.next_task_id
+          ? { id: Number(row.next_task_id), label: row.next_task_label, start_time: row.next_task_at }
+          : null,
       });
     }
     await this.fillContactsIntoList(data);
     response.data = data;
     return response;
+  }
+
+  /**
+   * GET /companies/counters: how many companies each quick filter of the list shows — all, led by the
+   * user, new, old, without deals, without a contact for QUIET_DAYS. Only the companies the user may see.
+   */
+  async counters(requester?: AuthUser): Promise<Record<string, number>> {
+    const params: unknown[] = [];
+    const bind = (value: unknown) => {
+      params.push(value);
+      return `$${params.length}`;
+    };
+    const where: string[] = ['c.deleted_at IS NULL'];
+    if (requester) {
+      const scope = new Access(requester).companySql('c', 'view');
+      if (scope.sql !== 'TRUE') where.push(bindNamed(scope.sql, scope.params, bind));
+    }
+    const me = bind(requester?.sub ?? 0);
+    const types = bind(CONTACT_TYPES);
+    const days = bind(QUIET_DAYS);
+    const [row] = await this.dataSource.query(
+      `WITH company_deal AS (${COMPANY_DEAL_PAIRS}),
+       st AS (
+         SELECT cd.company_id, ${LEAD_ID} AS agent_id
+           FROM company_deal cd
+           JOIN deal d ON d.id = cd.deal_id
+           LEFT JOIN "user" a ON a.id = d.agent_id AND a.deleted_at IS NULL
+          GROUP BY cd.company_id
+       )
+       SELECT count(*) AS "all",
+              count(*) FILTER (WHERE ${MANAGER_ID} = ${me}) AS mine,
+              count(*) FILTER (WHERE NOT c.is_old) AS fresh,
+              count(*) FILTER (WHERE c.is_old) AS old,
+              count(*) FILTER (WHERE st.company_id IS NULL) AS no_deals,
+              count(*) FILTER (WHERE NOT EXISTS (
+                SELECT 1 FROM event e
+                 WHERE e.company_id = c.id AND e.type = ANY(${types})
+                   AND e.created_at >= now() - make_interval(days => CAST(${days} AS int)))) AS quiet
+         FROM company c
+         LEFT JOIN st ON st.company_id = c.id
+         ${JOIN_RESPONSIBLE}
+        WHERE ${where.join(' AND ')}`,
+      params,
+    );
+    return {
+      all: Number(row?.all ?? 0),
+      mine: Number(row?.mine ?? 0),
+      new: Number(row?.fresh ?? 0),
+      old: Number(row?.old ?? 0),
+      no_deals: Number(row?.no_deals ?? 0),
+      no_contact: Number(row?.quiet ?? 0),
+      no_contact_days: QUIET_DAYS,
+    };
+  }
+
+  /**
+   * POST /companies/bulk, «Назначить менеджера»: the ticked companies the user may change get the
+   * «Ответственный» `responsible_id` (null — nobody), and their contacts too unless `with_contacts` is false.
+   * One UPDATE under the change right (Access.companySql 'update'); the others are named in `failed`.
+   */
+  async bulk(data: BulkClientDto, requester: AuthUser): Promise<{ done: number; failed: { id: number; message: string }[] }> {
+    const ids = [...new Set(data.ids.map(Number))];
+    const target = await checkResponsible(this.dataSource, data.responsible_id);
+    const params: unknown[] = [];
+    const bind = (value: unknown) => {
+      params.push(value);
+      return `$${params.length}`;
+    };
+    const scope = new Access(requester).companySql('c', 'update');
+    const sql = `UPDATE company c
+                    SET responsible_id = ${bind(target?.id ?? null)}, updated_by = ${bind(requester.sub)}, updated_at = now()
+                  WHERE c.id = ANY(${bind(ids)}) AND c.deleted_at IS NULL
+                    AND ${bindNamed(scope.sql, scope.params, bind)}
+                  RETURNING c.id`;
+    const rows = await AuditJournal.around(this.dataSource, 'company', 't.id = ANY($1)', [ids], () =>
+      this.dataSource.query(sql, params),
+    );
+    const done = (Array.isArray(rows?.[0]) ? rows[0] : rows).map((row: any) => Number(row.id));
+    if (done.length && data.with_contacts !== false) await this.handContactsOver(done, target?.id ?? null);
+    const doneSet = new Set(done);
+    const failed = ids
+      .filter((id) => !doneSet.has(id))
+      .map((id) => ({ id, message: 'Нет компании или нет права её менять' }));
+    return { done: done.length, failed };
+  }
+
+  /** The live contacts of `companyIds` get the «Ответственный» of their company (written to the journal). */
+  private async handContactsOver(companyIds: number[], responsibleId: number | null): Promise<void> {
+    if (!companyIds.length) return;
+    await AuditJournal.around(
+      this.dataSource,
+      'user',
+      `t.company_id = ANY($1) AND t.role = 'ctr_agent' AND t.deleted_at IS NULL`,
+      [companyIds],
+      () =>
+        this.dataSource.query(
+          `UPDATE "user" SET responsible_id = $2, updated_at = now()
+            WHERE company_id = ANY($1) AND role = 'ctr_agent' AND deleted_at IS NULL
+              AND responsible_id IS DISTINCT FROM $2`,
+          [companyIds, responsibleId],
+        ),
+    );
   }
 
   /** `q` of the list: the name, e-mail, phone, ИНН of the company, the name, e-mail, phone of a contact. */
@@ -346,6 +544,7 @@ export class CompanyService {
       'users.user_fillers.filler',
       'created_by',
       'primary_contact',
+      'responsible',
     ]);
 
     if (company) {
@@ -380,7 +579,12 @@ export class CompanyService {
       delete company['company_fillers'];
       delete (company as any).primary_contact;
 
-      (company as any).summary = await this.cardSummary(company.id);
+      // «Ответственный» of the card: a live employee or nobody
+      const responsible = company.responsible && !company.responsible.deleted_at
+        ? { id: company.responsible.id, username: company.responsible.username }
+        : null;
+      (company as any).responsible = responsible;
+      (company as any).summary = await this.cardSummary(company.id, responsible);
 
       // a company made by a channel (bot, card photo) or by a removed user has no author
       (company as any)['created_by'] = company.created_by
@@ -396,17 +600,20 @@ export class CompanyService {
   }
 
   /**
-   * The head of the company card: who leads the client (the responsible of its latest open deal, else
-   * of its latest deal), how many deals are open and in all, when the client was last active (the
+   * The head of the company card: who leads the client (its «Ответственный»; without one the responsible
+   * of its latest open deal, else of its latest deal), how many deals are open and in all, when the client was last active (the
    * latest event of its deals) and the nearest open task of the company or of its deals.
    */
-  private async cardSummary(companyId: number): Promise<Record<string, any>> {
+  private async cardSummary(
+    companyId: number,
+    responsible: { id: number; username: string } | null = null,
+  ): Promise<Record<string, any>> {
     const [deals] = await this.dataSource.query(
       `WITH cd AS (SELECT DISTINCT deal_id FROM (${COMPANY_DEAL_PAIRS}) p WHERE p.company_id = $1)
        SELECT count(*) AS deal_count,
               count(*) FILTER (WHERE d.closed_at IS NULL) AS open_deal_count,
-              (array_agg(a.id ORDER BY (d.closed_at IS NULL) DESC, d.created_at DESC) FILTER (WHERE a.id IS NOT NULL))[1] AS agent_id,
-              (array_agg(a.username ORDER BY (d.closed_at IS NULL) DESC, d.created_at DESC) FILTER (WHERE a.id IS NOT NULL))[1] AS agent_name,
+              ${LEAD_ID} AS agent_id,
+              ${LEAD_NAME} AS agent_name,
               (SELECT max(e.created_at) FROM event e WHERE e.deal_id IN (SELECT deal_id FROM cd)) AS last_activity_at
          FROM cd JOIN deal d ON d.id = cd.deal_id
          LEFT JOIN "user" a ON a.id = d.agent_id AND a.deleted_at IS NULL`,
@@ -424,7 +631,8 @@ export class CompanyService {
     return {
       deal_count: Number(deals?.deal_count ?? 0),
       open_deal_count: Number(deals?.open_deal_count ?? 0),
-      agent: deals?.agent_id ? { id: Number(deals.agent_id), username: deals.agent_name } : null,
+      // «Ответственный» first; without one — who leads the deals
+      agent: responsible ?? (deals?.agent_id ? { id: Number(deals.agent_id), username: deals.agent_name } : null),
       last_activity_at: deals?.last_activity_at ?? null,
       next_task: task ? { id: Number(task.id), label: task.label, start_time: task.start_time } : null,
     };
@@ -716,6 +924,13 @@ export class CompanyService {
     }
 
     const author = await this.helperService.extractUserFromRequest(request);
+    // «Ответственный»: the one chosen in the form (null — nobody), else the author when an employee
+    const responsible =
+      data.responsible_id !== undefined
+        ? await checkResponsible(this.dataSource, data.responsible_id)
+        : author && RESPONSIBLE_ROLES.includes(author.role)
+          ? { id: author.id }
+          : null;
     const companyFillers = (data.fillers ?? []).length
       ? this.createCompanyFillers(
           await this.fillerService.getFillersHashMap(data.fillers, FillableTablesEnum.COMPANY),
@@ -750,6 +965,7 @@ export class CompanyService {
           newCompany[field] = data[field] ?? null;
         }
         newCompany.created_by = author;
+        newCompany.responsible = responsible ? ({ id: responsible.id } as User) : null;
         newCompany.company_fillers = companyFillers;
 
         const result = await manager.save(newCompany);
@@ -764,6 +980,8 @@ export class CompanyService {
           newCtrAgent.company = { id: result.id } as Company;
           newCtrAgent.phone = agent.phone;
           newCtrAgent.created_by = author;
+          // the company's contacts are led by its manager
+          newCtrAgent.responsible = responsible ? ({ id: responsible.id } as User) : null;
           newCtrAgent.user_fillers = contactFillers[i].values.length
             ? this.userService.createUserFillers(contactFillers[i].definitions, contactFillers[i].values)
             : [];
@@ -907,7 +1125,7 @@ export class CompanyService {
     data: CreateCompanyFlatDto,
     requester?: AuthUser,
   ): Promise<void> {
-    const company = await this.helperService.getById(Company, id, ['deals']);
+    const company = await this.helperService.getById(Company, id, ['deals', 'responsible']);
     const access = requester ? new Access(requester) : null;
     const updatedFields: Field[] = [];
     const changes: Partial<Company> = {};
@@ -949,6 +1167,18 @@ export class CompanyService {
       if (field === 'inn') await this.assertInnIsFree(value, id);
       updatedFields.push(new Field(field, value, company[field]));
       (changes as any)[field] = value;
+    }
+
+    // «Ответственный»: who leads the client (a live employee, null — nobody)
+    let handOver: { id: number } | null | undefined; // undefined: not changed
+    if (data.responsible_id !== undefined) {
+      const next = await checkResponsible(this.dataSource, data.responsible_id);
+      const current = company.responsible && !company.responsible.deleted_at ? company.responsible : null;
+      if ((next?.id ?? null) !== (current?.id ?? null)) {
+        updatedFields.push(new Field('responsible', next?.username ?? null, current?.username ?? null));
+        changes.responsible = next ? ({ id: next.id } as User) : null;
+        if (data.responsible_with_contacts !== false) handOver = next;
+      }
     }
 
     // ------------------------------------------------ custom fields (checked, written below)
@@ -1063,6 +1293,9 @@ export class CompanyService {
       contact.role = RoleEnum.CTR_AGENT;
       contact.company = { id } as Company;
       contact.created_by = originated_by;
+      // a new contact of the company is led by the company's manager
+      const lead = changes.responsible !== undefined ? changes.responsible : company.responsible;
+      contact.responsible = lead && !(lead as User).deleted_at ? ({ id: lead.id } as User) : null;
       contact.user_fillers = newContactFillers[i].values.length
         ? this.userService.createUserFillers(newContactFillers[i].definitions, newContactFillers[i].values)
         : [];
@@ -1080,6 +1313,8 @@ export class CompanyService {
       }
       throw error;
     }
+    // the new manager takes the company's contacts too (the card's «и её контакты», on by default)
+    if (handOver !== undefined) await this.handContactsOver([id], handOver?.id ?? null);
 
     if (!updatedFields.length) return;
     company.deals.forEach((deal) => {

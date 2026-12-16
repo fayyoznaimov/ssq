@@ -1,8 +1,9 @@
 <template>
     <div class="flex flex-col gap-6">
         <div class="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center sm:gap-4">
-            <h1 class="text-xl">Аналитика по звонкам</h1>
+            <h1 class="text-xl text-muted-800 dark:text-white">Аналитика по звонкам</h1>
             <PeriodPicker v-model="period" />
+            <ExportButton name="Аналитика по звонкам" :columns="columns" :rows="sorted" :period="period" />
         </div>
         <div class="relative overflow-x-auto">
             <BaseTable
@@ -27,6 +28,7 @@
 <script lang="ts" setup>
 import BaseTable from '~/components/common/BaseTable.vue';
 import PeriodPicker from '~/components/analytics/PeriodPicker.vue';
+import ExportButton from '~/components/analytics/ExportButton.vue';
 import {type Column} from '~/components/common/types';
 import type { CallStat } from '~/types/stats';
 import { clock, spoken } from '~/utils/duration';

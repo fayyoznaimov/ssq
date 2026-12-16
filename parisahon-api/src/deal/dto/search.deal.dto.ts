@@ -1,5 +1,6 @@
 import { PaginationRequestDto } from '../../helper/dto/pagination.dto';
 import {
+  IsBooleanString,
   ArrayMaxSize,
   IsArray,
   IsDateString,
@@ -275,6 +276,11 @@ export class SearchDealDto extends PaginationRequestDto {
   @IsArray()
   @IsEnum(TaskTypes, { each: true })
   tasks: TaskTypes[];
+
+  /** «Застрявшие»: open deals where nothing happened for the days of their stage (deal_stage.stuck_days). */
+  @IsOptional()
+  @IsBooleanString()
+  stuck: string;
 
   @IsOptional()
   @IsNumberString()

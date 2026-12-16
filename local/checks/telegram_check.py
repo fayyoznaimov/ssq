@@ -9,9 +9,11 @@ when it is not running, the checks that reach it accept 503.
 Usage: py local/checks/telegram_check.py      (exit code 1 on any FAIL)
 Everything it creates is named AUDIT-tg-<run> and removed at the end.
 """
+import datetime
 import json
 import os
 import random
+import re
 import secrets
 import shlex
 import subprocess
@@ -95,6 +97,27 @@ def message_of(answer):
         m = body.get("message")
         return " ".join(m) if isinstance(m, list) else str(m)
     return str(body)
+
+
+def in_work_hours(task_sql):
+    """(ok, detail): the deadline of the task is ahead, within a week, on a working day and hour of the API
+    (CONTROL_WORK_HOURS / CONTROL_WORK_DAYS of the env file, in the API's TZ)."""
+    tz = env_value("TZ", "Asia/Tashkent") or "Asia/Tashkent"
+    hours = env_value("CONTROL_WORK_HOURS", "09:00-18:00") or "09:00-18:00"
+    m = re.match(r"^(\d{1,2}):(\d{2})-(\d{1,2}):(\d{2})$", hours.strip())
+    start, end = (int(m[1]) * 60 + int(m[2]), int(m[3]) * 60 + int(m[4])) if m else (9 * 60, 18 * 60)
+    days = set()
+    for part in (env_value("CONTROL_WORK_DAYS", "1-6") or "1-6").split(","):
+        a, _, b = part.strip().partition("-")
+        if a.isdigit() and (not b or b.isdigit()):
+            days.update(range(int(a), int(b or a) + 1))
+    local = f"(end_time at time zone '{tz}')"
+    row = psql(f"select extract(isodow from {local})::int, (extract(hour from {local}) * 60 + extract(minute from {local}))::int, "
+               f"end_time > now(), end_time < now() + interval '8 days' {task_sql} limit 1")
+    parts = (row.split("|") + ["", "", "", ""])[:4]
+    ok = (parts[0].isdigit() and int(parts[0]) in days and parts[1].isdigit() and start <= int(parts[1]) <= end
+          and parts[2] == "t" and parts[3] == "t")
+    return ok, (row, tz, hours, sorted(days))
 
 
 def main():
@@ -384,6 +407,73 @@ def main():
         st, _ = api("PATCH", "/messenger/settings", {"user_id": B["id"], "known_only": True}, A["token"])
         check("an agent cannot change another manager's settings -> 403", st == 403, st)
 
+        print("== missed calls: a call of the chat (`call`) and «Авто: перезвонить»")
+        # the service posts every call of a private chat as the chat's service message with `call`
+        # (parisahon-telegram-service/helpers/phone_call.py); AUTOPILOT=0 / AUTO_MISSED_CALL_TASK=0 keep the history only
+        tasks_on = env_value("AUTOPILOT", "1") != "0" and env_value("AUTO_MISSED_CALL_TASK", "1") != "0"
+        now = datetime.datetime.now().astimezone()
+        ago = lambda minutes: (now - datetime.timedelta(minutes=minutes)).isoformat(timespec="seconds")  # noqa: E731
+        caller = {"tg_id": 7_000_000_000 + random.randint(1, 900_000_000), "phone": f"+99894{random.randint(1000000, 9999999)}",
+                  "first_name": TAG, "last_name": "Звонящий"}
+        # a client the CRM knows (also when only known contacts are taken in by default)
+        caller_id = int(psql(f"insert into \"user\" (username, role, phone, tg_id) values ('{TAG} Звонящий', 'ctr_agent', "
+                             f"'{caller['phone']}', {caller['tg_id']}) returning id"))
+        r = incoming(A, 9101, "Здравствуйте, перезвоните мне", chat=caller, date=ago(30))
+        caller_deal = (r[1].get("deal_ids") or [None])[0]
+        check("the client writes to A: A's deal with the client",
+              r[1].get("status") == "saved" and r[1].get("contact_id") == caller_id and bool(caller_deal), r)
+        missed = {"reason": "missed", "duration": None, "video": False}
+        r = incoming(A, 9102, "", chat=caller, call=missed, date=ago(25))
+        check("the client's missed call -> 201 saved, in the client's one open deal of A, no new deal",
+              r[0] == 201 and r[1].get("status") == "saved" and r[1].get("deal_ids") == [caller_deal] and not r[1].get("created_deal"), r)
+        row = psql(f"select type, outgoing, user_id, target_user_id, deal_id, contact_id, coalesce(duration::text, ''), after_state->>'missed', "
+                   f"after_state->>'reason', after_state->>'message' from event where type = 13 and tg_message_id = 9102 and user_id = {caller_id or 0}")
+        check("history: a Telegram call (type 13) from the client to A, missed, no duration, in the deal and on the client",
+              row == f"13|f|{caller_id}|{A['id']}|{caller_deal}|{caller_id}||true|missed|Пропущенный звонок в Telegram", row)
+        n = psql(f"select count(*) from event where type = 12 and tg_message_id = 9102 and user_id = {caller_id or 0}")
+        check("... recorded as a call, not as an empty message", n == "0", n)
+        task_sql = f"from task where ctr_agent_id = {caller_id or 0} and label like 'Авто: перезвонить%'"
+        if tasks_on:
+            row = psql(f"select count(*), max(agent_id), max(deal_id), bool_and(closed_at is null), "
+                       f"bool_and(label like 'Авто: перезвонить: {TAG} Звонящий (пропущенный звонок в Telegram, %)') {task_sql}")
+            check("one task «Авто: перезвонить: <клиент> (пропущенный звонок в Telegram, <время>)» for A, in the deal, open",
+                  bool(r[1].get("task_id")) and row == f"1|{A['id']}|{caller_deal}|t|t", (r, row))
+            ok, detail = in_work_hours(task_sql)
+            check("... due soon, in working hours (CONTROL_WORK_HOURS / CONTROL_WORK_DAYS)", ok, detail)
+        r = incoming(A, 9102, "", chat=caller, call=missed, date=ago(25))
+        n = psql(f"select count(*) from event where type = 13 and tg_message_id = 9102 and user_id = {caller_id or 0}")
+        t = psql(f"select count(*) {task_sql}")
+        check("the same call delivered again -> duplicate: one history entry, one task",
+              r[1].get("status") == "duplicate" and n == "1" and t == ("1" if tasks_on else "0"), (r, n, t))
+        r = incoming(A, 9103, "", chat=caller, call={"reason": "busy", "duration": None, "video": True}, date=ago(20))
+        row = psql(f"select after_state->>'missed', after_state->>'video', after_state->>'message' from event where type = 13 and tg_message_id = 9103 and user_id = {caller_id or 0}")
+        t = psql(f"select count(*) {task_sql}")
+        check("a second missed call (a declined video call) while the task is open -> in the history, no second task",
+              r[1].get("status") == "saved" and not r[1].get("task_id") and t == ("1" if tasks_on else "0")
+              and row == "true|true|Пропущенный видеозвонок в Telegram (отклонён)", (r, t, row))
+        r = incoming(A, 9104, "", outgoing=True, chat=caller, call={"reason": "hangup", "duration": 42}, date=ago(15))
+        row = psql(f"select outgoing, user_id, target_user_id, duration, after_state->>'missed' from event where type = 13 and tg_message_id = 9104 and target_user_id = {caller_id or 0}")
+        check("A calls the client back from the phone (42 s): an outgoing call from A to the client, 42000 ms, not missed",
+              r[1].get("status") == "saved" and row == f"t|{A['id']}|{caller_id}|42000|false", (r, row))
+        if tasks_on:
+            row = psql(f"select count(*) filter (where closed_at is null), max(result) {task_sql}")
+            check("... the «перезвонить» task closed itself: «Клиенту перезвонили или написали»", row == "0|Клиенту перезвонили или написали", row)
+            r = incoming(A, 9105, "", chat=caller, call=missed, date=ago(10))
+            row = psql(f"select count(*), count(*) filter (where closed_at is null) {task_sql}")
+            check("the client calls again after the call-back and nobody answers -> a new task", bool(r[1].get("task_id")) and row == "2|1", (r, row))
+            r = incoming(A, 9106, "Не дозвонился, наберу после обеда", outgoing=True, chat=caller, date=ago(5))
+            row = psql(f"select count(*) filter (where closed_at is null) {task_sql}")
+            check("a message A writes to the client afterwards closes it too", r[1].get("status") == "saved" and row == "0", (r, row))
+        else:
+            t = psql(f"select count(*) {task_sql}")
+            check("AUTOPILOT=0 / AUTO_MISSED_CALL_TASK=0 in the env: calls in the history, no task", t == "0", t)
+        unknown_caller = {"tg_id": 7_000_000_000 + random.randint(1, 900_000_000), "phone": f"+99895{random.randint(1000000, 9999999)}",
+                          "first_name": TAG, "last_name": "Незнакомец"}
+        r = incoming(A, 9107, "", chat=unknown_caller, call=missed, date=ago(3))
+        n = psql(f"select count(*) from \"user\" where tg_id = {unknown_caller['tg_id']}")
+        check("a missed call of somebody who is not in the CRM -> ignored (unknown_caller): no contact, no deal, no task",
+              r[1].get("status") == "ignored" and r[1].get("reason") == "unknown_caller" and n == "0", (r, n))
+
         print("== a manager who is not a staff user any more (TG-14)")
         st, _ = api("DELETE", f"/users/{C['id']}", token=admin)
         r = incoming(C, 9001, "Клиент пишет уволенному")
@@ -442,7 +532,8 @@ def main():
         ids = ",".join(str(u["id"]) for u in users.values()) or "0"
         contacts = f"select id from \"user\" where username like '{TAG}%' and role = 'ctr_agent'"
         deals = f"select id from deal where agent_id in ({ids}) or id in (select \"dealId\" from deal_user where \"userId\" in ({contacts}))"
-        tasks = f"select id from task where deal_id in ({deals})"
+        # also tasks on a client's card without a deal and the managers' own tasks («Авто: перезвонить»)
+        tasks = f"select id from task where deal_id in ({deals}) or agent_id in ({ids}) or ctr_agent_id in ({contacts})"
         psql(";".join([
             "begin",
             f"delete from event where deal_id in ({deals}) or user_id in ({ids}) or user_id in ({contacts}) or target_user_id in ({contacts}) or target_user_id in ({ids}) or task_id in ({tasks})",

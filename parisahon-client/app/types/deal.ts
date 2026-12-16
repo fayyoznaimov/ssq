@@ -24,6 +24,12 @@ export type Deal = {
     // the trash (GET /deals/trash)
     deleted_at?: string | null;
     deleted_by?: User | null;
+    // the pulse of an open deal (GET /deals, /deals/board): the nearest open task, nothing planned,
+    // the last event and the days without any (only once past the stage's «застревает через»)
+    next_task_at?: string | null;
+    no_task?: boolean;
+    last_activity_at?: string | null;
+    stuck_days?: number | null;
 }
 
 export type DealStats = {
@@ -32,6 +38,8 @@ export type DealStats = {
     deals_with_overdue_tasks: string;
     new_deals_from_today: string;
     new_deals_from_yesterday: string;
+    // deals where nothing happened longer than their stage allows (an older API: absent)
+    stuck_deals?: string;
 }
 
 export type TaskType = {
@@ -102,6 +110,8 @@ export enum DealEventType {
     NewProduct = 14,
     NewStage = 15,
     NewWhatsAppMessage = 16,
+    // a call in WhatsApp (only the missed ones reach a linked device): after_state.message, .missed
+    NewWhatsAppCall = 19,
     GroupedEmails = -1,
     GroupedTgMessages = -2,
 }

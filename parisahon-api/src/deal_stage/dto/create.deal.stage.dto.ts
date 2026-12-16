@@ -33,4 +33,11 @@ export class CreateDealStageDto {
 
   @IsInt()
   collection_id: number;
+
+  /** «Застряла» after this many days without anything happening; null — the default (DEAL_STUCK_DAYS), 0 — never. */
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(365)
+  stuck_days?: number | null;
 }

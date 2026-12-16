@@ -18,6 +18,7 @@ import { ClientDealsService } from '../messenger/client-deals.service';
 import { MessengerFilterService, PHONE_KEY_SQL, keyOf } from '../messenger/messenger-filter.service';
 import { normalizePhone } from '../helper/phone';
 import { ACCOUNT_SQL, CHAT_SQL, isUniqueViolation, withChatLock } from '../messenger/message-key';
+import { MessengerCallService } from '../messenger/messenger-call.service';
 
 export interface InboxResult {
   status: 'saved' | 'duplicate' | 'ignored' | 'updated';
@@ -27,6 +28,8 @@ export interface InboxResult {
   event_ids: number[];
   created_contact: boolean;
   created_deal: boolean;
+  /** a missed call (`call`): the «Авто: перезвонить» task it made, if any */
+  task_id?: number | null;
 }
 
 /** Internal callers (a message sent from the CRM): the contact is the one the manager chose, not looked up again. */
@@ -54,6 +57,9 @@ const STAFF = [RoleEnum.ADMIN, RoleEnum.MANAGER, RoleEnum.AGENT];
  *  - the same Telegram message (key: the manager's account, the chat, the message id — messenger/message-key.ts,
  *    a unique index) is never saved twice, in any deal, so the service may retry after a failure, also
  *    in parallel (the deliveries of one chat run one after another); an edit (edited: true) updates the text;
+ *  - a call of the chat (`call`: the chat's service message about it) is a call, not a message: only with a
+ *    client the CRM knows, never opening a deal or a contact, and a client's missed call gives the manager
+ *    «Авто: перезвонить» (MessengerCallService); a message the manager writes to the client closes that task;
  *  - a manager who is no longer a staff user: 410 (the service keeps the message aside).
  */
 @Injectable()
@@ -68,6 +74,7 @@ export class TelegramInboxService {
     private lookup: MessengerLookupService,
     private clientDeals: ClientDealsService,
     private filter: MessengerFilterService,
+    private calls: MessengerCallService,
   ) {}
 
   /** The global default of «только известные контакты» (per manager: MessengerFilterService.knownOnly). */
@@ -117,7 +124,10 @@ export class TelegramInboxService {
 
     let contact = options.contact ?? (await this.findContact(data.chat.tg_id, data.chat.phone));
     let createdContact = false;
+    const call = data.call && !data.edited ? data.call : null;
     if (!contact) {
+      // a call with somebody who is not in the CRM: a phone has private calls (as recordings, calls.service.ts)
+      if (call) return { ...empty, reason: 'unknown_caller' };
       // written from the phone to somebody who is not in the CRM: a personal chat until the person writes back
       if (data.outgoing) return { ...empty, reason: 'outgoing_unknown' };
       if (data.edited) return { ...empty, reason: 'edit_of_unknown_message' };
@@ -138,6 +148,22 @@ export class TelegramInboxService {
     }
     // the same number in WhatsApp, in the background
     if (contact.phone && !contact.wa_id && !data.outgoing) this.lookup.lookupLater(agent.id, contact.id);
+
+    if (call) {
+      const date = data.date ? new Date(data.date) : null;
+      const r = await this.calls.receive({
+        channel: 'telegram',
+        agent,
+        contact,
+        outgoing: data.outgoing,
+        key: data.tg_message_id,
+        reason: call.reason ?? null,
+        durationSec: call.duration ?? null,
+        video: Boolean(call.video),
+        date,
+      });
+      return { status: r.status, contact_id: contact.id, deal_ids: r.deal_ids, event_ids: r.event_ids, created_contact: false, created_deal: false, task_id: r.task_id };
+    }
 
     const fromUser = data.outgoing ? agent : contact;
     const toUser = data.outgoing ? contact : agent;
@@ -204,6 +230,8 @@ export class TelegramInboxService {
       from_user_id: fromUser.id,
     });
     if (choice.afterClose) await this.clientDeals.noteAfterClose(deal, 'Telegram');
+    // the manager wrote to the client: their «Авто: перезвонить» task is done (CallBackService)
+    if (data.outgoing) await this.calls.answered(contact.id);
     this.logger.log(
       `telegram message ${data.tg_message_id} of user ${agent.id} -> contact ${contact.id}, deal ${deal.id}${choice.afterClose ? ' (closed recently)' : ''}${files.length ? `, files ${files.length}` : ''}`,
     );

@@ -1,3 +1,6 @@
+import { taskShownSql } from '../task/task-shown';
+import { lastActivitySql, stuckAfterSql } from '../deal/deal-pulse';
+import { CLOSING_STAGE_KINDS } from '../deal_stage/stage-kind';
 import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Deal } from 'src/deal/deal.entity';
@@ -82,7 +85,8 @@ export class AnalyticsService {
     const stageRows: any[] = await this.dealRepository.query(
       `SELECT s.id, s.name, s.color, s."order", s.description, s.kind,
               COALESCE(n.deal_count, 0) AS deal_count, COALESCE(n.budget, 0) AS total_deal_budget,
-              t.average AS average_time_in_stage, COALESCE(t.count, 0) AS stage_time_count
+              t.average AS average_time_in_stage, COALESCE(t.count, 0) AS stage_time_count,
+              COALESCE(rc.reached, 0) AS reached_count
          FROM deal_stage s
          JOIN collection c ON c.id = s.collection_id AND c.is_active = true
          LEFT JOIN LATERAL (
@@ -93,6 +97,12 @@ export class AnalyticsService {
              FROM deal_stage_record r JOIN deal d ON d.id = r.deal_id
             WHERE r.stage_id = s.id AND r.moved_after_minutes IS NOT NULL AND ${dealFilter}
          ) t ON TRUE
+         -- the deals that have been in the stage, now or before (the funnel: how far the deals get)
+         LEFT JOIN LATERAL (
+           SELECT COUNT(DISTINCT r.deal_id) AS reached
+             FROM deal_stage_record r JOIN deal d ON d.id = r.deal_id
+            WHERE r.stage_id = s.id AND ${dealFilter}
+         ) rc ON TRUE
         ORDER BY s."order", s.id`,
       params,
     );
@@ -128,7 +138,89 @@ export class AnalyticsService {
         total_deal_budget: Number(row.total_deal_budget),
         average_time_in_stage: number(row.average_time_in_stage),
         stage_time_count: Number(row.stage_time_count),
+        reached_count: Number(row.reached_count),
       })),
+    };
+  }
+
+  /**
+   * The overview of «Аналитика» (GET /analytics/overview): the main numbers of the period next to the
+   * same-length period before it, and what needs attention now — as the first screen of a CRM's
+   * analytics. Every number is one cheap count; the answers come from «Контроль» (ControlService).
+   */
+  async overview(from: Date, till: Date): Promise<Record<string, any>> {
+    const span = till.getTime() - from.getTime();
+    const prevTill = new Date(from.getTime() - 1);
+    const prevFrom = new Date(prevTill.getTime() - span);
+    const sla = Number(process.env.CONTROL_SLA_MINUTES || 15);
+
+    const numbers = async (a: Date, b: Date) => {
+      const row: any = (
+        await this.dealRepository.query(
+          `SELECT
+             (SELECT COUNT(*) FROM deal d WHERE d.deleted_at IS NULL AND d.created_at >= $1 AND d.created_at <= $2) AS new_deals,
+             (SELECT COALESCE(SUM(d.budget), 0) FROM deal d WHERE d.deleted_at IS NULL AND d.created_at >= $1 AND d.created_at <= $2) AS new_budget,
+             (SELECT COUNT(*) FROM deal d JOIN deal_stage s ON s.id = d.stage_id
+               WHERE d.deleted_at IS NULL AND d.closed_at >= $1 AND d.closed_at <= $2 AND s.kind = $3) AS won,
+             (SELECT COALESCE(SUM(d.budget), 0) FROM deal d JOIN deal_stage s ON s.id = d.stage_id
+               WHERE d.deleted_at IS NULL AND d.closed_at >= $1 AND d.closed_at <= $2 AND s.kind = $3) AS won_budget,
+             (SELECT COUNT(*) FROM deal d JOIN deal_stage s ON s.id = d.stage_id
+               WHERE d.deleted_at IS NULL AND d.closed_at >= $1 AND d.closed_at <= $2 AND s.kind = $4) AS lost,
+             (SELECT COUNT(*) FROM company c WHERE c.deleted_at IS NULL AND c.created_at >= $1 AND c.created_at <= $2) AS new_companies,
+             (SELECT COUNT(*) FROM "user" u WHERE u.role = $5 AND u.deleted_at IS NULL AND u.created_at >= $1 AND u.created_at <= $2) AS new_contacts,
+             (SELECT COUNT(*) FROM recording r WHERE r.created_at >= $1 AND r.created_at <= $2) AS calls,
+             (SELECT COUNT(*) FROM task t WHERE t.closed_at >= $1 AND t.closed_at <= $2 AND ${taskShownSql('t')}) AS tasks_done`,
+          [a, b, StageKind.WON, StageKind.LOST, RoleEnum.CTR_AGENT],
+        )
+      )[0];
+      const control = await this.controlService.report({ from: a, till: b, slaMinutes: sla, waitingHours: 2 });
+      const won = Number(row.won);
+      const lost = Number(row.lost);
+      return {
+        new_deals: Number(row.new_deals),
+        new_budget: Number(row.new_budget),
+        won,
+        won_budget: Number(row.won_budget),
+        lost,
+        // of the deals closed in the period, the share won
+        win_rate: won + lost > 0 ? Math.round((won / (won + lost)) * 100) : null,
+        average_won: won > 0 ? Math.round(Number(row.won_budget) / won) : null,
+        new_clients: Number(row.new_companies) + Number(row.new_contacts),
+        calls: Number(row.calls),
+        tasks_done: Number(row.tasks_done),
+        first_response_median_sec: control.summary.first_response_median_sec,
+        in_sla_share: control.summary.in_sla_share,
+        waiting_now: control.summary.waiting_now,
+      };
+    };
+
+    const closing = CLOSING_STAGE_KINDS.map((k) => `'${k}'`).join(', ');
+    const [current, previous, now] = await Promise.all([
+      numbers(from, till),
+      numbers(prevFrom, prevTill),
+      this.dealRepository.query(
+        `SELECT
+           (SELECT COUNT(*) FROM task t WHERE t.closed_at IS NULL AND t.end_time < now() AND ${taskShownSql('t')}) AS overdue_tasks,
+           (SELECT COUNT(*) FROM deal d LEFT JOIN deal_stage s ON s.id = d.stage_id
+             WHERE d.deleted_at IS NULL AND d.closed_at IS NULL AND COALESCE(s.kind, '') NOT IN (${closing})
+               AND NOT EXISTS (SELECT 1 FROM task t WHERE t.deal_id = d.id AND t.closed_at IS NULL)) AS deals_without_tasks,
+           (SELECT COUNT(*) FROM deal d JOIN deal_stage s ON s.id = d.stage_id
+             WHERE d.deleted_at IS NULL AND ${stuckAfterSql('d', 's')} > 0
+               AND ${lastActivitySql('d')} < now() - make_interval(days => (${stuckAfterSql('d', 's')})::int)) AS stuck_deals`,
+      ),
+    ]);
+    const attention = now[0] ?? {};
+    return {
+      period: { from, till },
+      previous_period: { from: prevFrom, till: prevTill },
+      current,
+      previous: { ...previous, waiting_now: null },
+      now: {
+        overdue_tasks: Number(attention.overdue_tasks ?? 0),
+        deals_without_tasks: Number(attention.deals_without_tasks ?? 0),
+        stuck_deals: Number(attention.stuck_deals ?? 0),
+        waiting_now: current.waiting_now,
+      },
     };
   }
 
@@ -210,7 +302,8 @@ export class AnalyticsService {
               wd.count AS won_count, wd.budget AS won_budget,
               (SELECT COUNT(*) FROM company c WHERE c.created_by = u.id AND c.deleted_at IS NULL AND c.is_old = false
                   AND c.created_at >= $1 AND c.created_at <= $2) AS new_client_count,
-              rc.count AS call_count, rc.outgoing AS outgoing_call_count, rc.duration AS total_call_duration
+              rc.count AS call_count, rc.outgoing AS outgoing_call_count, rc.duration AS total_call_duration,
+              tk.created AS task_created, tk.closed AS task_closed, tk.overdue AS task_overdue
          FROM "user" u
          LEFT JOIN "group" g ON g.id = u.group_id
          LEFT JOIN LATERAL (
@@ -227,6 +320,13 @@ export class AnalyticsService {
            SELECT COUNT(*) AS count, COUNT(*) FILTER (WHERE r.outgoing) AS outgoing, COALESCE(SUM(r.duration), 0) AS duration
              FROM recording r WHERE r.user_id = u.id AND r.created_at >= $1 AND r.created_at <= $2
          ) rc ON TRUE
+         -- tasks of the employee: set in the period, done in the period, overdue now (amoCRM's «по активностям»)
+         LEFT JOIN LATERAL (
+           SELECT COUNT(*) FILTER (WHERE t.created_at >= $1 AND t.created_at <= $2) AS created,
+                  COUNT(*) FILTER (WHERE t.closed_at >= $1 AND t.closed_at <= $2) AS closed,
+                  COUNT(*) FILTER (WHERE t.closed_at IS NULL AND t.end_time < now()) AS overdue
+             FROM task t WHERE t.agent_id = u.id AND ${taskShownSql('t')}
+         ) tk ON TRUE
         WHERE u.role IN ('admin', 'manager', 'agent')
         ORDER BY u.username`,
       [from, till, StageKind.WON],
@@ -270,9 +370,16 @@ export class AnalyticsService {
           first_response_median_sec: answers?.first_response_median_sec ?? null,
           response_median_sec: answers?.response_median_sec ?? null,
           in_sla_share: answers?.in_sla_share ?? null,
+          task_created: +row.task_created,
+          task_closed: +row.task_closed,
+          task_overdue: +row.task_overdue,
         };
       })
-      .filter((row) => !row.deleted || row.deal_count || row.won_count || row.new_client_count || row.call_count || row.turns);
+      .filter(
+        (row) =>
+          !row.deleted || row.deal_count || row.won_count || row.new_client_count || row.call_count || row.turns ||
+          row.task_created || row.task_closed,
+      );
 
     return { period: { from, till }, norm: control.norm, data };
   }
@@ -452,6 +559,24 @@ export class AnalyticsService {
       .orderBy('t0.order', 'ASC')
       .getRawMany();
 
+    // the deals of the other pipelines (and without a stage): one line, so the stages add up to the total
+    const otherPipelines: { count: string; budget: string }[] = await this.dealRepository.query(
+      `SELECT COUNT(*) AS count, COALESCE(SUM(d.budget), 0) AS budget
+         FROM deal d
+         LEFT JOIN deal_stage s ON s.id = d.stage_id
+         LEFT JOIN collection c ON c.id = s.collection_id
+        WHERE d.deleted_at IS NULL AND d.created_at >= $1 AND d.created_at <= $2 AND c.is_active IS NOT TRUE`,
+      [period.from_date, period.till_date],
+    );
+    if (Number(otherPipelines[0]?.count ?? 0) > 0) {
+      dealStats.push({
+        id: null,
+        name: 'Другие воронки',
+        deal_count_in_stage: otherPipelines[0].count,
+        total_budget_in_stage: otherPipelines[0].budget,
+      });
+    }
+
     const totalDealStats = await this.dealRepository
       .createQueryBuilder('t0')
       .where('t0.created_at >= :from_date AND t0.created_at <= :till_date')
@@ -507,10 +632,10 @@ export class AnalyticsService {
       .orderBy('t0.username', 'ASC')
       .getRawMany();
 
-    // Contact stats
+    // Clients in the deals of the period, by the deal's responsible employee (it was all time whatever the period)
     const contactStats = await this.userRepository
       .createQueryBuilder('t0')
-      .leftJoin('t0.assigned_deals', 't1')
+      .leftJoin('t0.assigned_deals', 't1', 't1.created_at >= :from_date AND t1.created_at <= :till_date')
       .leftJoin('t1.ctr_agents', 't2')
       .leftJoin('t1.company', 't3')
       .select('t0.id', 'id')
@@ -518,16 +643,21 @@ export class AnalyticsService {
       .addSelect('COUNT(DISTINCT t2.id)', 'ctr_agent_count')
       .addSelect('COUNT(DISTINCT t3.id)', 'company_count')
       .where('t0.role IN (:...roles)', { roles: STAFF_ROLES })
+      .setParameters(period)
       .groupBy('t0.id')
       .getRawMany();
 
-    // Total Contact count
+    // New clients of the period: companies and contacts added in it
     const totalCompanyCount = await this.companyRepository
       .createQueryBuilder('t0')
+      .where('t0.created_at >= :from_date AND t0.created_at <= :till_date')
+      .setParameters(period)
       .getCount();
     const totalCtrAgentCount = await this.userRepository
       .createQueryBuilder('t0')
       .where('t0.role = :role', { role: RoleEnum.CTR_AGENT })
+      .andWhere('t0.created_at >= :from_date AND t0.created_at <= :till_date')
+      .setParameters(period)
       .getCount();
 
     // Task stats (tasks created in the period)

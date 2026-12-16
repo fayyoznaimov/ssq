@@ -467,6 +467,7 @@ export class DealStageService {
       newDealStage.order = order;
       newDealStage.description = data.description;
       newDealStage.color = data.color;
+      if (data.stuck_days !== undefined) newDealStage.stuck_days = data.stuck_days;
       newDealStage.collection = collection;
 
       return manager.save(newDealStage);
@@ -514,6 +515,8 @@ export class DealStageService {
     }
     targetDealStage.description = data.description;
     targetDealStage.color = data.color;
+    // sent only by the settings that show it: an older page keeps the value
+    if (data.stuck_days !== undefined) targetDealStage.stuck_days = data.stuck_days;
 
     await this.dealStageRepository.save(targetDealStage);
   }

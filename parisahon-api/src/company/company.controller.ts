@@ -19,6 +19,7 @@ import { SimilarService } from './similar.service';
 import { SimilarQueryDto } from './dto/similar.query.dto';
 import { CompanyService } from './company.service';
 import { CreateCompanyDto } from './dto/create.company.dto';
+import { BulkClientDto } from './dto/bulk.client.dto';
 import {
   CreateCompanyFlatDto,
 } from './dto/update.company.dto';
@@ -48,6 +49,18 @@ export class CompanyController {
     @Req() request: Request,
   ): Promise<Record<string, any>> {
     return instanceToPlain(await this.companyService.search(query, request['user']));
+  }
+
+  /** The numbers on the quick filters of the list (all, mine, new, old, without deals, without a contact). */
+  @Get('counters')
+  async counters(@Req() request: Request): Promise<Record<string, number>> {
+    return this.companyService.counters(request['user']);
+  }
+
+  /** «Назначить менеджера» on the ticked companies (BulkClientDto); those the user may not change are in `failed`. */
+  @Post('bulk')
+  async bulk(@Body() data: BulkClientDto, @Req() request: Request): Promise<Record<string, any>> {
+    return this.companyService.bulk(data, request['user']);
   }
 
   /** Company-wide numbers (turnover, the biggest clients): analytics, admin and manager only (ACL-18). */

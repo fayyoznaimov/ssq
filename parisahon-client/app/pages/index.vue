@@ -256,6 +256,12 @@ const statCards = computed<StatCard[]>(() => {
             color: 'text-green-500', to: tasksLink('closed'), hint: 'Открыть выполненные задачи'},
         {key: 'no-task', title: 'Сделки без задач', value: n(t.deals_without_tasks), caption: 'на сейчас',
             color: n(t.deals_without_tasks) ? 'text-amber-500' : 'text-muted-400', to: dealsLink({preset: 'no-task'}), hint: 'Открыть сделки без задач'},
+        {key: 'stuck', title: 'Застрявшие сделки', value: n(t.stuck_deals), caption: 'на сейчас',
+            color: n(t.stuck_deals) ? 'text-orange-500' : 'text-muted-400', to: dealsLink({preset: 'stuck'}),
+            hint: 'Открыть сделки, где ничего не происходит дольше, чем допускает этап'},
+        {key: 'waiting', title: 'Клиенты ждут ответа', value: t.waiting_clients === null ? '—' : n(t.waiting_clients), caption: 'на сейчас',
+            color: n(t.waiting_clients) ? 'text-orange-500' : 'text-muted-400', to: {path: '/analytics/control'},
+            hint: 'Клиенты написали и ждут ответа дольше нормы: открыть «Контроль»'},
         {key: 'won', title: 'Успешные сделки', value: n(t.succesfull_deals), caption: periodCaption.value,
             color: 'text-green-500',
             to: won ? dealsLink({stage_id: String(won.id), stage_name: won.name, closed_from: from, closed_till: till}) : undefined,
@@ -450,7 +456,7 @@ onMounted(() => {
             </BaseButtonGroup>
         </div>
         <!-- one number per card; a card that has a list behind it opens that list with the same filter -->
-        <div class="grid grid-cols-2 md:grid-cols-4 gap-3 sm:gap-4 mt-6 sm:mt-8">
+        <div class="grid grid-cols-2 md:grid-cols-5 gap-3 sm:gap-4 mt-6 sm:mt-8" data-stat-cards>
             <component
                 :is="card.to ? NuxtLink : 'div'"
                 v-for="card in statCards"

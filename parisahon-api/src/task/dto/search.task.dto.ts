@@ -4,8 +4,11 @@ import {
   IsBooleanString,
   IsDateString,
   IsEnum,
+  IsIn,
   IsNumberString,
   IsOptional,
+  IsString,
+  MaxLength,
 } from 'class-validator';
 
 /** Status filter of GET /tasks. Without it: open tasks (what the deal page and older clients expect). */
@@ -85,4 +88,25 @@ export default class SearchTaskDto extends PaginationRequestDto {
   @IsOptional()
   @IsDateString()
   created_till: string;
+
+  /** `short`: the few fields of the deal, client, people and type the task pages show (TaskService.fetchAll). */
+  @IsOptional()
+  @IsIn(['short'])
+  fields: string;
+
+  /** The day of the board: open tasks not overdue whose day (the start, today once started) is from this moment… */
+  @IsOptional()
+  @IsDateString()
+  day_from: string;
+
+  /** …and before this one. */
+  @IsOptional()
+  @IsDateString()
+  day_till: string;
+
+  /** GET /tasks/counters: the starts of tomorrow, the day after, next week, the week after (ISO, comma-separated). */
+  @IsOptional()
+  @IsString()
+  @MaxLength(200)
+  edges: string;
 }

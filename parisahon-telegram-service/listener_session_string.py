@@ -10,6 +10,9 @@
   - chats are filtered (helpers/chat_filter.py): bots, Telegram's service accounts with login codes,
     groups and "Saved Messages" are never recorded;
   - edits of a message are sent too (edited: true): the CRM replaces the recorded text;
+  - calls of a private chat (the chat's service message about a call, which Pyrogram gives as an empty message)
+    are read from the raw message and sent with "call": the CRM keeps them in the client's history and makes
+    «Авто: перезвонить» of a client's missed one (helpers/phone_call.py);
   - a message sent from the CRM is answered with what Telegram accepted; each manager has their own
     send queue, so a big upload of one manager does not hold up the others. A chat the in-memory session
     has not met since the start is looked up in the dialogs, then by the client's phone; the access hashes
@@ -44,9 +47,9 @@ from pyrogram.handlers import EditedMessageHandler, MessageHandler
 load_dotenv()  # take environment variables from .env.
 
 from helpers import config  # noqa: E402  (after load_dotenv)
-from helpers import media_download, media_type_handler, message_handler, name_lookup, phone_lookup, profile_photo, session_crypto, session_state  # noqa: E402
+from helpers import media_download, media_type_handler, message_handler, name_lookup, phone_call, phone_lookup, profile_photo, session_crypto, session_state  # noqa: E402
 from helpers.api_client import CrmApi  # noqa: E402
-from helpers.chat_filter import chat_type_is_private, iso_date, message_payload, peer_of, reason_to_skip  # noqa: E402
+from helpers.chat_filter import NO_CONTENT, chat_type_is_private, iso_date, message_payload, peer_of, reason_to_skip  # noqa: E402
 from helpers.file import File  # noqa: E402
 from helpers.Logger import Logger  # noqa: E402
 from helpers.call_recordings_handler import check_for_existing_recordings  # noqa: E402
@@ -435,20 +438,43 @@ async def edited_handler(client: Client, message: pyrogram.types.Message) -> Non
     await handle(client, message, edited=True)
 
 
+async def call_of(ctx: ClientContext, message: pyrogram.types.Message) -> Optional[dict]:
+    """A call of a private chat (helpers/phone_call.py): Pyrogram gives it as an empty message, the raw one says
+    what it is. The direction goes onto the message (Pyrogram leaves `outgoing` unset for service messages)."""
+    if not phone_call.may_be_call(message):
+        return None
+    try:
+        call = await phone_call.fetch(ctx.client, message.id)
+    except Exception as e:  # never stops the listener: the message is skipped as empty
+        listener_logger.warning(f"[{ctx.name}] message {message.id}: not read as a call: {error_name(e)}")
+        return None
+    if call is not None:
+        message.outgoing = call.pop("outgoing")
+    return call
+
+
 async def handle(client: Client, message: pyrogram.types.Message, edited: bool) -> None:
     ctx = contexts_by_name.get(client.name)
     if ctx is None:
         listener_logger.warning(f"message for an unknown client {client.name}, skipped")
         return
+    call = None if edited else await call_of(ctx, message)
     reason = reason_to_skip(message, ctx.me.id)
+    if reason == NO_CONTENT and call is not None:
+        reason = None
     if reason:
         message_logger.info(f"[{ctx.name}] chat {message.chat.id} message {message.id} skipped{' (edit)' if edited else ''}: {reason}")
         return
     touch(ctx.user_id)
 
-    files = [] if edited else await save_files(client, message)
+    files = [] if edited or call is not None else await save_files(client, message)
     photo = profile_photo.PHOTO_UNCHANGED if edited else await profile_photo.fresh_photo(client, peer_of(message, ctx.me.id), photo_cache)
     payload, peer = message_payload(message, ctx.me.id, ctx.user_id, files, photo=photo, edited=edited)
+    if call is not None:
+        payload["call"] = call
+        message_logger.info(f"[{ctx.name}] chat {peer['tg_id']} message {message.id} is a call: "
+                            f"{'outgoing' if payload['outgoing'] else 'incoming'}, {call['reason']}, {call['duration'] or 0}s"
+                            f"{' (missed)' if phone_call.is_missed({**call, 'outgoing': payload['outgoing']}) else ''}")
     result = await deliver(payload)
     # handed over (saved, refused or waiting in the outbox): a later catch-up starts after it
     remember(ctx.user_id, message.chat.id, message.id)

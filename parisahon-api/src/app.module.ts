@@ -41,6 +41,7 @@ import { AiModule } from './ai/ai.module';
 import { AiInsightsModule } from './ai-insights/ai-insights.module';
 import { AuditModule } from './audit/audit.module';
 import { HistoryModule } from './history/history.module';
+import { SavedViewModule } from './saved-view/saved-view.module';
 import { AuthGuard } from './auth/auth.guard';
 
 @Module({
@@ -83,6 +84,8 @@ import { AuthGuard } from './auth/auth.guard';
     AiInsightsModule,
     // the readable client history of the deal page: header, the whole client, the reason of a loss (src/history)
     HistoryModule,
+    // «Мои фильтры»: the employees' own saved filter sets of the lists (src/saved-view)
+    SavedViewModule,
     // the journal «кто что изменил» and the request context of every request (src/audit)
     AuditModule,
   ],

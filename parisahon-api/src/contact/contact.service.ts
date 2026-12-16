@@ -24,6 +24,34 @@ import { HelperService } from '../helper/helper.service';
 import { Access } from '../auth/access';
 import { AuthUser } from '../auth/auth.guard';
 import { phoneDigits } from '../helper/phone';
+import { EventTypes } from '../events/event.entity';
+import { checkResponsible } from '../company/responsible';
+import { BulkClientDto } from '../company/dto/bulk.client.dto';
+import { AuditJournal } from '../audit/audit-journal';
+
+/** A contact with the client: a message, a letter or a call, either way (as «Последний контакт» of the companies). */
+const CONTACT_EVENT_TYPES = [
+  EventTypes.NEW_EMAIL,
+  EventTypes.NEW_SMS,
+  EventTypes.NEW_TELEGRAM_MESSAGE,
+  EventTypes.NEW_WHATSAPP_MESSAGE,
+  EventTypes.NEW_CALL_RECORDING,
+  EventTypes.NEW_TELEGRAM_CALL,
+  EventTypes.NEW_WHATSAPP_CALL,
+];
+
+const CONTACT_CHANNEL: Record<number, string> = {
+  [EventTypes.NEW_EMAIL]: 'email',
+  [EventTypes.NEW_SMS]: 'sms',
+  [EventTypes.NEW_TELEGRAM_MESSAGE]: 'telegram',
+  [EventTypes.NEW_WHATSAPP_MESSAGE]: 'whatsapp',
+  [EventTypes.NEW_CALL_RECORDING]: 'call',
+  [EventTypes.NEW_TELEGRAM_CALL]: 'call',
+  [EventTypes.NEW_WHATSAPP_CALL]: 'call',
+};
+
+/** «Нет контакта 30+ дней» of the contacts list, as of the companies (company.service QUIET_DAYS). */
+const QUIET_DAYS = 30;
 
 /** A condition with named parameters (Access) put into raw SQL with $n parameters. */
 function bindNamed(sql: string, named: Record<string, any>, bind: (value: unknown) => string): string {
@@ -80,7 +108,7 @@ export class ContactService {
       companyScope = bindNamed(companies.sql, companies.params, bind);
     }
     const contactRole = bind(RoleEnum.CTR_AGENT);
-    const filtrationQuery = this.createFiltrationQueryString(query, bind);
+    const filtrationQuery = this.createFiltrationQueryString(query, bind, requester?.sub);
 
     /**
      * Using RAW sql for better control over the query!
@@ -88,22 +116,24 @@ export class ContactService {
     const unionQuery = `
       WITH union_results_with_count AS (
         SELECT 'user' AS type, u.id, u.username AS name, u.email, u.company_id, c.name AS company_name, u.phone,
-        u.updated_at, u.created_at, u.created_by, u.updated_by
+        u.updated_at, u.created_at, u.created_by, u.updated_by, ur.id AS responsible_id, ur.username AS responsible_name
         FROM public.user u
         LEFT JOIN public.company c ON u.company_id = c.id AND c.deleted_at IS NULL
+        LEFT JOIN public.user ur ON ur.id = u.responsible_id AND ur.deleted_at IS NULL
         ${userQuery ? userQuery + ' AND ' : ' WHERE '}
         u.role = ${contactRole} AND u.deleted_at IS NULL AND ${contactScope}
         UNION
         SELECT 'company' AS type, cmpn.id, cmpn.name, cmpn.email, NULL AS company_id, NULL AS company_name, cmpn.phone,
-        cmpn.updated_at, cmpn.created_at, cmpn.created_by, cmpn.updated_by
+        cmpn.updated_at, cmpn.created_at, cmpn.created_by, cmpn.updated_by, cr.id AS responsible_id, cr.username AS responsible_name
         FROM public.company cmpn
+        LEFT JOIN public.user cr ON cr.id = cmpn.responsible_id AND cr.deleted_at IS NULL
         ${companyQuery ? companyQuery + ' AND ' : ' WHERE '}
         cmpn.deleted_at IS NULL AND ${companyScope}
       )
       SELECT *, COUNT(*) OVER() as total_count
-      FROM union_results_with_count
+      FROM union_results_with_count r
       ${filtrationQuery}
-      ORDER BY ${sortBy === 'company' ? 'company_name' : sortBy} ${sortByType}, type, id ${sortByType}
+      ORDER BY ${sortBy === 'company' ? 'company_name' : sortBy === 'agent' ? 'responsible_name' : sortBy} ${sortByType}${sortBy === 'agent' ? ' NULLS LAST' : ''}, type, id ${sortByType}
       LIMIT ${bind(limit)}
       OFFSET ${bind(skip)};
     `;
@@ -142,7 +172,17 @@ export class ContactService {
       result,
       additionalHashMaps,
     );
-    await this.addActivity(responseData, userIds, companyIds);
+    // «Ответственный» of every row (a live employee), shown before who leads its deals
+    const responsible = new Map<string, { id: number; username: string }>();
+    for (const row of result as any[]) {
+      if (row.responsible_id) {
+        responsible.set(`${row.type === 'user' ? 'user' : 'company'}-${row.id}`, {
+          id: Number(row.responsible_id),
+          username: row.responsible_name,
+        });
+      }
+    }
+    await this.addActivity(responseData, userIds, companyIds, responsible);
 
     /**
      * Appending the response data to pagination data!
@@ -160,9 +200,85 @@ export class ContactService {
     return response;
   }
 
+  /**
+   * GET /contacts/counters: how many contacts each quick filter of «Контакты» shows — all, led by the user,
+   * without a company, without deals, without a contact for QUIET_DAYS. Only the contacts the user may see.
+   */
+  async counters(requester?: AuthUser): Promise<Record<string, number>> {
+    const params: unknown[] = [];
+    const bind = (value: unknown) => {
+      params.push(value);
+      return `$${params.length}`;
+    };
+    const where = [`u.role = ${bind(RoleEnum.CTR_AGENT)}`, 'u.deleted_at IS NULL'];
+    if (requester) {
+      const scope = new Access(requester).contactSql('u', 'view');
+      if (scope.sql !== 'TRUE') where.push(bindNamed(scope.sql, scope.params, bind));
+    }
+    const me = bind(requester?.sub ?? 0);
+    const types = bind(CONTACT_EVENT_TYPES);
+    const days = bind(QUIET_DAYS);
+    const [row] = await this.dataSource.query(
+      `SELECT count(*) AS "all",
+              count(*) FILTER (WHERE ur.id = ${me}) AS mine,
+              count(*) FILTER (WHERE c.id IS NULL) AS no_company,
+              count(*) FILTER (WHERE NOT EXISTS (
+                SELECT 1 FROM deal_user du JOIN deal d ON d.id = du."dealId"
+                 WHERE du."userId" = u.id AND d.deleted_at IS NULL)) AS no_deals,
+              count(*) FILTER (WHERE NOT EXISTS (
+                SELECT 1 FROM event e
+                 WHERE e.contact_id = u.id AND e.type = ANY(${types})
+                   AND e.created_at >= now() - make_interval(days => CAST(${days} AS int)))) AS quiet
+         FROM "user" u
+         LEFT JOIN company c ON c.id = u.company_id AND c.deleted_at IS NULL
+         LEFT JOIN "user" ur ON ur.id = u.responsible_id AND ur.deleted_at IS NULL
+        WHERE ${where.join(' AND ')}`,
+      params,
+    );
+    return {
+      all: Number(row?.all ?? 0),
+      mine: Number(row?.mine ?? 0),
+      no_company: Number(row?.no_company ?? 0),
+      no_deals: Number(row?.no_deals ?? 0),
+      no_contact: Number(row?.quiet ?? 0),
+      no_contact_days: QUIET_DAYS,
+    };
+  }
+
+  /**
+   * POST /contacts/bulk, «Назначить менеджера»: the ticked contacts the user may change get the
+   * «Ответственный» `responsible_id` (null — nobody); the others are named in `failed`. Written to the journal.
+   */
+  async bulk(data: BulkClientDto, requester: AuthUser): Promise<{ done: number; failed: { id: number; message: string }[] }> {
+    const ids = [...new Set(data.ids.map(Number))];
+    const target = await checkResponsible(this.dataSource, data.responsible_id);
+    const params: unknown[] = [];
+    const bind = (value: unknown) => {
+      params.push(value);
+      return `$${params.length}`;
+    };
+    const scope = new Access(requester).contactSql('u', 'update');
+    const sql = `UPDATE "user" u
+                    SET responsible_id = ${bind(target?.id ?? null)}, updated_by = ${bind(requester.sub)}, updated_at = now()
+                  WHERE u.id = ANY(${bind(ids)}) AND u.role = ${bind(RoleEnum.CTR_AGENT)} AND u.deleted_at IS NULL
+                    AND ${bindNamed(scope.sql, scope.params, bind)}
+                  RETURNING u.id`;
+    const result = await AuditJournal.around(this.dataSource, 'user', 't.id = ANY($1)', [ids], () =>
+      this.dataSource.query(sql, params),
+    );
+    const done = new Set<number>((Array.isArray(result?.[0]) ? result[0] : result).map((row: any) => Number(row.id)));
+    const failed = ids.filter((id) => !done.has(id)).map((id) => ({ id, message: 'Нет контакта или нет права его менять' }));
+    return { done: done.size, failed };
+  }
+
   /** «Ответственный» (the manager of the latest deal) and «Последнее касание» (the latest event) of the page's rows. */
-  private async addActivity(rows: ContactDto[], userIds: number[], companyIds: number[]): Promise<void> {
-    const info = new Map<string, { agent_id: number | null; agent_name: string | null; last_at: string | null }>();
+  private async addActivity(
+    rows: ContactDto[],
+    userIds: number[],
+    companyIds: number[],
+    responsible = new Map<string, { id: number; username: string }>(),
+  ): Promise<void> {
+    const info = new Map<string, { agent_id: number | null; agent_name: string | null; last_at: string | null; deal_count?: number | string }>();
     if (userIds.length) {
       const found: any[] = await this.dataSource.query(
         `SELECT x.id,
@@ -170,14 +286,21 @@ export class ContactService {
                   WHERE du."userId" = x.id AND d.deleted_at IS NULL ORDER BY d.created_at DESC LIMIT 1) AS agent_id,
                 (SELECT a.username FROM deal_user du JOIN deal d ON d.id = du."dealId" JOIN "user" a ON a.id = d.agent_id
                   WHERE du."userId" = x.id AND d.deleted_at IS NULL ORDER BY d.created_at DESC LIMIT 1) AS agent_name,
+                (SELECT count(*) FROM deal_user du JOIN deal d ON d.id = du."dealId"
+                  WHERE du."userId" = x.id AND d.deleted_at IS NULL) AS deal_count,
                 GREATEST(
                   (SELECT MAX(e.created_at) FROM event e WHERE e.user_id = x.id),
                   (SELECT MAX(e.created_at) FROM event e WHERE e.target_user_id = x.id),
                   (SELECT MAX(e.created_at) FROM event e
                     WHERE e.deal_id IN (SELECT du."dealId" FROM deal_user du WHERE du."userId" = x.id))
-                ) AS last_at
-           FROM unnest($1::int[]) AS x(id)`,
-        [userIds],
+                ) AS last_at,
+                lc.created_at AS last_contact_at, lc.type AS last_contact_type, lc.outgoing AS last_contact_outgoing
+           FROM unnest($1::int[]) AS x(id)
+           LEFT JOIN LATERAL (
+             SELECT e.created_at, e.type, e.outgoing FROM event e
+              WHERE e.contact_id = x.id AND e.type = ANY($2) ORDER BY e.created_at DESC LIMIT 1
+           ) lc ON TRUE`,
+        [userIds, CONTACT_EVENT_TYPES],
       );
       found.forEach((row) => info.set(`user-${row.id}`, row));
     }
@@ -188,17 +311,31 @@ export class ContactService {
                   WHERE d.company_id = x.id AND d.deleted_at IS NULL ORDER BY d.created_at DESC LIMIT 1) AS agent_id,
                 (SELECT a.username FROM deal d JOIN "user" a ON a.id = d.agent_id
                   WHERE d.company_id = x.id AND d.deleted_at IS NULL ORDER BY d.created_at DESC LIMIT 1) AS agent_name,
+                (SELECT count(*) FROM deal d WHERE d.company_id = x.id AND d.deleted_at IS NULL) AS deal_count,
                 (SELECT MAX(e.created_at) FROM event e
-                  WHERE e.deal_id IN (SELECT d.id FROM deal d WHERE d.company_id = x.id)) AS last_at
-           FROM unnest($1::int[]) AS x(id)`,
-        [companyIds],
+                  WHERE e.deal_id IN (SELECT d.id FROM deal d WHERE d.company_id = x.id)) AS last_at,
+                lc.created_at AS last_contact_at, lc.type AS last_contact_type, lc.outgoing AS last_contact_outgoing
+           FROM unnest($1::int[]) AS x(id)
+           LEFT JOIN LATERAL (
+             SELECT e.created_at, e.type, e.outgoing FROM event e
+              WHERE e.company_id = x.id AND e.type = ANY($2) ORDER BY e.created_at DESC LIMIT 1
+           ) lc ON TRUE`,
+        [companyIds, CONTACT_EVENT_TYPES],
       );
       found.forEach((row) => info.set(`company-${row.id}`, row));
     }
     for (const row of rows) {
-      const found = info.get(`${row.type === ContactTypes.CTR_AGENT ? 'user' : 'company'}-${row.id}`);
-      row.agent = found?.agent_id ? { id: Number(found.agent_id), username: found.agent_name } : null;
+      const key = `${row.type === ContactTypes.CTR_AGENT ? 'user' : 'company'}-${row.id}`;
+      const found = info.get(key);
+      row.agent = responsible.get(key) ?? (found?.agent_id ? { id: Number(found.agent_id), username: found.agent_name } : null);
+      row.responsible_id = responsible.get(key)?.id ?? null;
+      row.deal_count = Number(found?.deal_count ?? 0);
       row.last_activity_at = found?.last_at ?? null;
+      // «Посл. контакт»: the latest letter, message or call with the client and its channel (as in the companies list)
+      const contactAt = (found as any)?.last_contact_at ?? null;
+      row.last_contact_at = contactAt;
+      row.last_contact_channel = contactAt ? CONTACT_CHANNEL[Number((found as any).last_contact_type)] ?? null : null;
+      row.last_contact_outgoing = contactAt ? !!(found as any).last_contact_outgoing : null;
     }
   }
 
@@ -318,8 +455,33 @@ export class ContactService {
   private createFiltrationQueryString(
     data: SearchContactDto,
     bind: (value: unknown) => string,
+    requesterId?: number,
   ): string {
     const queries = [];
+
+    // who leads the contact (company): its «Ответственный»
+    if (data.agent === 'none') queries.push('r.responsible_id IS NULL');
+    else if (data.agent === 'me') queries.push(requesterId ? `r.responsible_id = ${bind(requesterId)}` : 'FALSE');
+    else if (data.agent) queries.push(`r.responsible_id = ${bind(Number(data.agent))}`);
+
+    if (data.no_company === 'true') queries.push(`r.type = 'user' AND r.company_name IS NULL`);
+
+    if (data.no_deals === 'true') {
+      queries.push(`(CASE WHEN r.type = 'user'
+        THEN NOT EXISTS (SELECT 1 FROM deal_user ndu JOIN deal nd ON nd.id = ndu."dealId"
+                          WHERE ndu."userId" = r.id AND nd.deleted_at IS NULL)
+        ELSE NOT EXISTS (SELECT 1 FROM deal nd WHERE nd.company_id = r.id AND nd.deleted_at IS NULL) END)`);
+    }
+
+    // no letter, message or call with the contact (company) for N days: its own events (event.contact_id / company_id)
+    if (data.no_contact_days) {
+      const since = `now() - make_interval(days => CAST(${bind(Number(data.no_contact_days))} AS int))`;
+      const types = bind(CONTACT_EVENT_TYPES);
+      queries.push(`((r.type = 'user' AND NOT EXISTS (SELECT 1 FROM event qe WHERE qe.contact_id = r.id
+                        AND qe.type = ANY(${types}) AND qe.created_at >= ${since}))
+                  OR (r.type = 'company' AND NOT EXISTS (SELECT 1 FROM event qe WHERE qe.company_id = r.id
+                        AND qe.type = ANY(${types}) AND qe.created_at >= ${since})))`);
+    }
 
     if (data.name) {
       queries.push(`name ILIKE ${bind(`%${data.name}%`)}`);
@@ -418,13 +580,13 @@ export class ContactService {
 
       if (Object.keys(query.sort).length != 0) {
         if (
-          !['name', 'email', 'phone', 'company', 'id', 'created_at', 'updated_at'].includes(
+          !['name', 'email', 'phone', 'company', 'agent', 'id', 'created_at', 'updated_at'].includes(
             Object.keys(query.sort)[0],
           )
         ) {
           throw new BadRequestException({
             message: [
-              'each value in sort must be one of the following values: id, name, email, phone, company, created_at, updated_at',
+              'each value in sort must be one of the following values: id, name, email, phone, company, agent, created_at, updated_at',
             ],
             error: 'Bad Request',
             statusCode: 400,

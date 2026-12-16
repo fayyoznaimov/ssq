@@ -18,7 +18,7 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 import { DisconnectReason, buildAckStanza, downloadMediaMessage, generateMessageIDV2, jidNormalizedUser } from '@whiskeysockets/baileys'
 import { openAuthStore, listStoredSessions, setAsideUnreadable, sessionFile } from './auth-store.js'
-import { buildPayload, chatKind, describeMessage, isoWithOffset, phoneFromJid, reasonToSkip, resolveChat, timestampSec, userOf } from './message-map.js'
+import { buildPayload, chatKind, describeMessage, isoWithOffset, missedCallOf, phoneFromJid, reasonToSkip, resolveChat, timestampSec, userOf } from './message-map.js'
 import { saveMedia, removeFiles, EXT_MIME } from './media.js'
 import { maskPhone, shortId, quietPrePairingAckErrors } from './log.js'
 
@@ -47,9 +47,17 @@ export function disconnectText(code) {
 
 class BoundedSet {
   constructor(max) { this.max = max; this.map = new Map() }
-  add(v) { this.map.delete(v); this.map.set(v, true); if (this.map.size > this.max) this.map.delete(this.map.keys().next().value) }
+  add(v, value = true) { this.map.delete(v); this.map.set(v, value); if (this.map.size > this.max) this.map.delete(this.map.keys().next().value) }
   has(v) { return this.map.has(v) }
+  get(v) { return this.map.get(v) }
   delete(v) { return this.map.delete(v) }
+}
+
+/** The phone JID of a <call> stanza's caller_pn ('998901234567@s.whatsapp.net' or bare digits), else null. */
+export function callerPnJid(value) {
+  if (!value) return null
+  const text = String(value)
+  return /^\d{5,16}$/.test(text) ? `${text}@s.whatsapp.net` : (phoneFromJid(text) ? text : null)
 }
 
 class Session {
@@ -79,6 +87,7 @@ class Session {
     this.ownIds = new BoundedSet(2000)
     this.seen = new BoundedSet(5000)
     this.contacts = new Map()
+    this.callers = new BoundedSet(500) // call id -> the caller's phone JID (<call caller_pn>), for LID-addressed calls
     this.queue = Promise.resolve()
     this.events = new EventEmitter()
   }
@@ -345,6 +354,16 @@ export class SessionManager {
         if (c.phoneNumber && phoneFromJid(c.phoneNumber)) s.contacts.set(jidNormalizedUser(c.phoneNumber), merged)
       }
     }
+    // the calls themselves are not sent anywhere: Baileys turns one that rang out into a missed-call message
+    // (messages.upsert, message-map.js missedCallOf); its <call> stanzas name the caller's phone (caller_pn),
+    // kept here by call id for a caller WhatsApp addresses by LID
+    sock.ev.on('call', (calls) => {
+      if (gen !== s.gen) return
+      for (const call of calls || []) {
+        const pn = callerPnJid(call?.callerPn)
+        if (call?.id && pn) s.callers.add(call.id, pn)
+      }
+    })
     sock.ev.on('contacts.upsert', remember)
     sock.ev.on('contacts.update', remember)
     // the first sync after linking: only the contacts are used (names, LID <-> phone), never the messages
@@ -658,16 +677,26 @@ export class SessionManager {
     s.seen.add(dedupKey)
 
     const sock = s.sock
+    const call = missedCallOf(msg)
     const chat = await resolveChat(msg, {
       selfUsers: s.selfUsers(),
       lidToPn: (lid) => sock?.signalRepository?.lidMapping?.getPNForLID?.(lid),
       contact: (jid) => s.contacts.get(jid),
+      callerPn: call ? s.callers.get(msg.key.id) : undefined,
     })
     // the client's profile picture: with the first message of the chat after the start, then once a day
     chat.photo = this.photos && sock ? await this.photos.forMessage(sock, chat.wa_id) : null
-    const d = describeMessage(msg)
+    const d = call ? { text: '', media: null } : describeMessage(msg)
     let text = d.text || ''
     const files = []
+    if (call) {
+      // a client's call that rang out: the CRM keeps it in the history and gives the manager «Перезвонить»
+      const payload = buildPayload({ msg, agentId: s.userId, agentPhone: s.phone, chat, text, files, call })
+      const result = await this.outbox.deliver(payload)
+      this.logger.info(`user ${s.userId}: missed ${call.video ? 'video ' : ''}call ${shortId(payload.wa_message_id)} ` +
+        `chat ${maskPhone(chat.phone || chat.wa_id)}: ${result ? result.status || 'ok' : 'queued/dropped'}`)
+      return payload
+    }
     if (d.media) {
       const saved = await saveMedia({
         msg, media: d.media, uploadsDir: this.config.uploadsDir, maxFileMb: this.config.maxFileMb, ffmpegBin: this.config.ffmpegBin,

@@ -4,8 +4,8 @@
         <DefineCell v-slot="{ item, column, card }">
             <!-- a cell that leads to a page is a real link: it opens in a new tab and its address can be copied -->
             <component
-                :is="isAnchor(item, column) ? NuxtLink : 'div'"
-                v-bind="isAnchor(item, column) ? { to: cellLink(item, column) } : {}"
+                :is="cellTag(item, column, card)"
+                v-bind="cellAttrs(item, column, card)"
                 :class="cellBoxClass(item, column, card)"
                 :style="cellBoxStyle(column, card)"
                 :title="cellTitle(item, column)"
@@ -50,8 +50,8 @@
         </DefineEmpty>
 
         <!-- «Колонки»: hide the columns a user does not need (kept per list in this browser) -->
-        <div v-if="showPicker" class="mb-2 flex justify-end">
-            <ColumnPicker v-model="hiddenColumns" :columns="pickerColumns" />
+        <div v-if="showPicker && !props.pickerOutside" class="mb-2 flex justify-end">
+            <ColumnPicker v-model="hiddenColumns" :columns="pickerColumns" :can-reset="hasDefaultHidden" @reset="resetColumns" />
         </div>
 
         <!-- a phone: every row is a card (the table showed two columns and hid the rest past the edge) -->
@@ -153,11 +153,13 @@
             class="dark:bg-muted-800 bg-muted-50 whitespace-nowrap w-full"
             shape="rounded"
             :local-storage-key="localStorageKey"
+            :max-height="props.maxHeight"
         >
             <template #header="{widths}">
                 <TairoTableHeading
                     v-if="props.bulkActions"
-                    class="p-4 min-w-12 max-w-12 w-12"
+                    class="min-w-12 max-w-12 w-12"
+                    :class="[props.dense ? 'px-3 py-1.5' : 'p-4', props.stickyFirst && 'sticky left-0 z-10']"
                     name="bulkActions"
                     :local-storage-key="localStorageKey"
                 >
@@ -169,10 +171,10 @@
                     />
                 </TairoTableHeading>
                 <TairoTableHeading
-                    v-for="column in visibleColumns"
+                    v-for="(column, index) in visibleColumns"
                     :key="column.name"
-                    class="py-2.5 px-4 relative whitespace-nowrap"
-                    :class="alignClass(column)"
+                    class="py-2.5 whitespace-nowrap"
+                    :class="[props.dense ? 'px-3' : 'px-4', alignClass(column), stickyClass(column, index, true) || 'relative']"
                     scope="col"
                     :resizable="column.resizable"
                     :style="column.headerStyle"
@@ -224,14 +226,16 @@
                 >
                     <TairoTableCell
                         v-if="props.bulkActions"
-                        class="p-4"
+                        :class="cellPad"
+                        :dense="props.dense"
                     >
                         <BasePlaceload class="h-4 rounded-md w-full" />
                     </TairoTableCell>
                     <TairoTableCell
                         v-for="column in visibleColumns"
                         :key="column.name"
-                        class="p-4"
+                        :class="cellPad"
+                        :dense="props.dense"
                     >
                         <BasePlaceload class="h-4 rounded-md w-full min-w-12" />
                     </TairoTableCell>
@@ -249,10 +253,12 @@
                 <TairoTableRow
                     v-for="item in props.data"
                     :key="item.id"
+                    :active="props.activeId != null && props.selector(item) === props.activeId"
                 >
                     <TairoTableCell
                         v-if="bulkActions"
-                        class="p-4"
+                        :class="[props.dense ? 'px-3 !py-1.5' : 'p-4', props.stickyFirst && stickyBody, props.stickyFirst && 'left-0']"
+                        :dense="props.dense"
                     >
                         <BaseCheckbox
                             :model-value="isRowSelected(item)"
@@ -260,12 +266,12 @@
                         />
                     </TairoTableCell>
                     <TairoTableCell
-                        v-for="column in visibleColumns"
+                        v-for="(column, index) in visibleColumns"
                         :key="column.name"
-                        :class="[columnClass(item, column), alignClass(column)]"
+                        :class="[columnClass(item, column), alignClass(column), cellPad, stickyClass(column, index, false)]"
                         :style="columnStyle(column)"
                         :light="true"
-                        class="p-4"
+                        :dense="props.dense"
                         @click="onCellClick($event, item, column)"
                     >
                         <ReuseCell :item="item" :column="column" />
@@ -281,7 +287,7 @@
 </template>
 
 <script lang="ts" setup>
-import { createReusableTemplate, useLocalStorage, useMediaQuery } from "@vueuse/core";
+import { createReusableTemplate, StorageSerializers, useLocalStorage, useMediaQuery } from "@vueuse/core";
 import { conformToMask } from "text-mask-core";
 import type { RouteLocationRaw } from "vue-router";
 
@@ -303,7 +309,8 @@ import { stringToMask } from "~/utils/text";
 interface Props {
     columns: Column[];
     data: any[];
-    sortBy: Record<string, number>;
+    // a table without sorting (Контроль, Перевозчики) passes none: its heading has no arrows
+    sortBy?: Record<string, number>;
     actions?: boolean;
     loading?: boolean;
     bulkActions?: boolean;
@@ -324,14 +331,29 @@ interface Props {
     // is kept per list in this browser (localStorage «<id>-hidden-columns»). The name of the row (the card's
     // heading) and the buttons cannot be hidden, nor a column with `hideable: false`
     columnPicker?: boolean;
+    // the page shows the «Колонки» button itself, in its own toolbar (the table exposes hiddenColumns, pickerColumns)
+    pickerOutside?: boolean;
+    // rows of 40 px (default) instead of 56: half as many more on a screen
+    dense?: boolean;
+    // a CSS length: the rows scroll inside the table's box and the heading stays in view
+    maxHeight?: string;
+    // the first column (and the checkboxes) stays in view when the table scrolls sideways
+    stickyFirst?: boolean;
+    // a click on a row calls this instead of opening its page (the quick view next to the list);
+    // with Ctrl, Cmd or Shift the page still opens in a new tab. Not on a phone: a card opens its page
+    rowClick?: (item: any) => void;
+    // the row open in the quick view
+    activeId?: number | string | null;
 }
 
 const props = withDefaults(defineProps<Props>(), {
     shimmerSlots: 10,
+    sortBy: () => ({}),
     selector: (t: any) => t.id,
     selected: () => [],
     emptyText: "Пока ничего нет",
     cards: true,
+    dense: true,
 });
 
 const localStorageKey = (props.id || "-1") + "-widths";
@@ -358,15 +380,38 @@ const primaryColumn = computed(() =>
 
 const canHide = (column: Column) => !isActionColumn(column) && column !== primaryColumn.value && column.hideable !== false;
 
+/**
+ * The user's own choice, or nothing yet: then the columns marked `defaultHidden` are hidden. The old key
+ * («<id>-hidden-columns») was written as [] by itself on the first visit, so an empty old list is not a choice;
+ * a list with names is carried over.
+ */
+function carriedOver(): string[] | null {
+    try {
+        const old = JSON.parse(localStorage.getItem(`${props.id}-hidden-columns`) || "null");
+        return Array.isArray(old) && old.length ? old.filter((n) => typeof n === "string") : null;
+    } catch {
+        return null;
+    }
+}
+
 // a column of a stored name that is gone (an extra field deleted since) is simply not there
 const storedHidden = props.id
-    ? useLocalStorage<string[]>(`${props.id}-hidden-columns`, [])
-    : ref<string[]>([]);
+    ? useLocalStorage<string[] | null>(`${props.id}-columns-hidden`, carriedOver(), { serializer: StorageSerializers.object })
+    : ref<string[] | null>(null);
+
+const hasDefaultHidden = computed(() => props.columns.some((c) => c.defaultHidden && canHide(c)));
 
 const hiddenColumns = computed<string[]>({
-    get: () => (Array.isArray(storedHidden.value) ? storedHidden.value.filter((n) => typeof n === "string") : []),
+    get: () => (Array.isArray(storedHidden.value)
+        ? storedHidden.value.filter((n) => typeof n === "string")
+        : props.columns.filter((c) => c.defaultHidden && canHide(c)).map((c) => c.name)),
     set: (names) => { storedHidden.value = [...new Set(names)]; },
 });
+
+/** back to the columns of a new user */
+function resetColumns() {
+    storedHidden.value = null;
+}
 
 const showPicker = computed(() => !!(props.columnPicker && props.id));
 
@@ -383,6 +428,43 @@ const pickerColumns = computed(() =>
         .filter((c) => !isActionColumn(c) && (!asCards.value || c.mobile !== "hide" || c === primaryColumn.value))
         .map((c) => ({ name: c.name, label: c.label, fixed: !canHide(c) }))
 );
+
+defineExpose({
+    hiddenColumns,
+    pickerColumns,
+    hasDefaultHidden,
+    resetColumns,
+    setHidden: (names: string[]) => { hiddenColumns.value = names; },
+});
+
+/* ---------- density, the columns that stay in view ---------- */
+
+const cellPad = computed(() => (props.dense ? "px-3 py-2" : "p-4"));
+
+const stickyBody = "sticky z-[5] bg-white dark:bg-muted-800 group-hover:bg-muted-50 dark:group-hover:bg-muted-900 group-data-[active]:bg-primary-50 dark:group-data-[active]:bg-muted-900";
+
+/**
+ * With `stickyFirst` the first column stays at the left edge (after the checkboxes) and the buttons of a row at
+ * the right one, each with a line on its inner side: a table wider than the screen keeps the name and the actions.
+ */
+function stickyClass(column: Column, index: number, heading: boolean) {
+    if (!props.stickyFirst) return undefined;
+    if (index === 0) {
+        return [
+            heading ? "sticky z-10" : stickyBody,
+            props.bulkActions ? "left-12" : "left-0",
+            "shadow-[1px_0_0_0_rgb(226_232_240)] dark:shadow-[1px_0_0_0_rgb(51_65_85)]",
+        ];
+    }
+    if (isActionColumn(column)) {
+        return [
+            heading ? "sticky z-10" : stickyBody,
+            "right-0 !px-1.5",
+            "shadow-[-1px_0_0_0_rgb(226_232_240)] dark:shadow-[-1px_0_0_0_rgb(51_65_85)]",
+        ];
+    }
+    return undefined;
+}
 
 /* ---------- a failed load ---------- */
 
@@ -503,11 +585,37 @@ function isAnchor(item: any, column: Column) {
     return !!cellLink(item, column);
 }
 
+/** with `rowClick` a link cell is a plain <a>: a click opens the quick view, Ctrl / Cmd / Shift / the wheel — the page */
+const quickView = (card?: boolean) => !!props.rowClick && !card && !asCards.value;
+
+function cellTag(item: any, column: Column, card?: boolean) {
+    if (!isAnchor(item, column)) return "div";
+    return quickView(card) ? "a" : NuxtLink;
+}
+
+function cellAttrs(item: any, column: Column, card?: boolean) {
+    if (!isAnchor(item, column)) return {};
+    const link = cellLink(item, column)!;
+    if (!quickView(card)) return { to: link };
+    return {
+        href: router.resolve(link).href,
+        onClick: (e: MouseEvent) => {
+            if (e.ctrlKey || e.metaKey || e.shiftKey || e.button !== 0) return;
+            e.preventDefault();
+            props.rowClick!(item);
+        },
+    };
+}
+
 /** Clicks on links, buttons and fields inside the cell keep their own action; selecting text does not open the row */
 function onCellClick(e: MouseEvent, item: any, column: Column) {
     const target = e.target as HTMLElement | null;
     if (target?.closest("a, button, input, label, select, textarea")) return;
     if (column.click) return column.click(item);
+    if (props.rowClick && !asCards.value && column.name !== "actions" && !(e.ctrlKey || e.metaKey || e.shiftKey)) {
+        if (!window.getSelection()?.toString()) props.rowClick(item);
+        return;
+    }
     const link = cellLink(item, column);
     if (!link || window.getSelection()?.toString()) return;
     if (e.ctrlKey || e.metaKey || e.shiftKey) {
@@ -589,7 +697,7 @@ function alignClass(column: Column) {
 
 function columnClass(item: any, column: Column) {
     return [
-        { "cursor-pointer": column.link || column.click || (props.rowLink && column.name !== "actions") },
+        { "cursor-pointer": column.link || column.click || ((props.rowLink || props.rowClick) && column.name !== "actions") },
         column.classes?.(item),
     ];
 }

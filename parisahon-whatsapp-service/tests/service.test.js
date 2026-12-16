@@ -313,3 +313,30 @@ test('the CRM is down: incoming messages wait in the outbox and go out later', a
   assert.deepEqual(h.crm.requests.slice(-2).map((r) => r.body.wa_message_id), ['W1', 'W2'])
   assert.equal(h.outbox.size, 0)
 })
+
+test('missed call: the stub Baileys makes of a call that rang out reaches the CRM once, with the caller of the <call>', async (t) => {
+  const { WAMessageStubType } = await import('@whiskeysockets/baileys')
+  const h = await harness(t)
+  const sock = await connected(h)
+  // a LID-addressed caller: the <call> stanzas name the phone (Baileys' call.callerPn)
+  sock.emit('call', [{ chatId: '207843005431853@lid', from: '207843005431853@lid', callerPn: '998935554433@s.whatsapp.net', id: 'CALL1', status: 'offer' }])
+  sock.emit('call', [{ chatId: '207843005431853@lid', from: '207843005431853@lid', id: 'CALL1', status: 'timeout' }])
+  // as Baileys makes it: no content, no push name
+  const stub = (id, jid, type = WAMessageStubType.CALL_MISSED_VOICE) => waMessage({ id, jid, message: null, messageStubType: type, pushName: null })
+  sock.emit('messages.upsert', { type: 'notify', messages: [stub('CALL1', '207843005431853@lid')] })
+  sock.emit('messages.upsert', { type: 'notify', messages: [stub('CALL2', '998907654321@s.whatsapp.net', WAMessageStubType.CALL_MISSED_VIDEO)] })
+  // a group call and a call answered or ended early give nothing
+  sock.emit('messages.upsert', { type: 'notify', messages: [stub('GCALL', '998907654321@s.whatsapp.net', WAMessageStubType.CALL_MISSED_GROUP_VOICE)] })
+  await waitFor(() => h.crm.requests.length === 2)
+  await sleep(50)
+  const [a, b] = h.crm.requests.map((r) => r.body)
+  assert.deepEqual({ ...a, date: undefined }, {
+    agent_id: 5, agent_phone: '+998901234567', chat: { wa_id: '207843005431853@lid', phone: '+998935554433', name: null, photo: null },
+    wa_message_id: 'CALL1', text: '', outgoing: false, date: undefined, files: [], call: { reason: 'timeout', video: false },
+  })
+  assert.deepEqual([b.wa_message_id, b.chat.phone, b.call], ['CALL2', '+998907654321', { reason: 'timeout', video: true }])
+  // delivered again (an offline call comes as 'append'): posted once
+  sock.emit('messages.upsert', { type: 'append', messages: [stub('CALL2', '998907654321@s.whatsapp.net', WAMessageStubType.CALL_MISSED_VIDEO)] })
+  await sleep(100)
+  assert.equal(h.crm.requests.length, 2)
+})

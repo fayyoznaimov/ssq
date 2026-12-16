@@ -72,6 +72,17 @@
                         >
                             {{ item.name }}
                         </span>
+                        <!-- my tasks overdue and for today (useTaskBadge): red while some are overdue -->
+                        <span
+                            v-if="item.subject === 'Task' && taskBadgeTotal > 0"
+                            data-task-badge
+                            class="rounded-full px-1.5 text-xs font-semibold leading-5 tabular-nums"
+                            :class="[
+                                taskBadge && taskBadge.overdue > 0 ? 'bg-red-500 text-white' : 'bg-white/90 text-primary-700 dark:bg-muted-600 dark:text-white',
+                                !isOpen ? 'absolute -top-1 -end-1 text-[10px] leading-4 px-1' : 'ms-auto',
+                            ]"
+                            :title="taskBadgeTitle"
+                        >{{ taskBadgeTotal }}</span>
                         <span
                             v-if="
                                 item.subject === 'Task' && notificationCount > 0
@@ -123,6 +134,11 @@ const commonStore = useCommonStore();
 const { notificationCount } = storeToRefs(commonStore);
 const { $socket } = useNuxtApp();
 const route = useRoute();
+const { badge: taskBadge, refresh: refreshTaskBadge } = useTaskBadge();
+const taskBadgeTotal = computed(() => (taskBadge.value ? taskBadge.value.overdue + taskBadge.value.today : 0));
+const taskBadgeTitle = computed(() => taskBadge.value ? `Мои задачи: просрочено ${taskBadge.value.overdue}, на сегодня ${taskBadge.value.today}` : '');
+useLive((changes) => { if (liveTouches(changes, 'tasks')) refreshTaskBadge(); });
+let badgeTimer: ReturnType<typeof setInterval> | null = null;
 
 /** the menu item of the open page: its own address or a page under it (/deals → /deals/35, /deals/trash) */
 function isCurrent(to: string) {
@@ -141,10 +157,13 @@ function onNotification() {
 
 onMounted(() => {
     ($socket as any)?.on("notification", onNotification);
+    refreshTaskBadge();
+    badgeTimer = setInterval(refreshTaskBadge, 5 * 60_000);
 });
 
 onUnmounted(() => {
     ($socket as any)?.off("notification", onNotification);
+    if (badgeTimer) clearInterval(badgeTimer);
 });
 </script>
 

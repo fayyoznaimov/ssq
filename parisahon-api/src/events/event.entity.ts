@@ -28,6 +28,8 @@ export enum EventTypes {
   NEW_CALL_RECORDING = 10,
   NEW_SMS = 11,
   NEW_TELEGRAM_MESSAGE = 12,
+  // a call in a manager's Telegram chat with a client (messenger/messenger-call.service.ts): outgoing,
+  // duration (ms, null when nobody talked), tg_message_id, after_state.missed / reason / video
   NEW_TELEGRAM_CALL = 13,
   NEW_PRODUCT = 14,
   NEW_DEAL_STAGE = 15,
@@ -38,6 +40,9 @@ export enum EventTypes {
   // a letter or a message was moved to another deal: the trace in the deal it left
   // (after_state.data: event_id, type, to_deal)
   EVENT_MOVED = 18,
+  // a client's call in a manager's WhatsApp that rang out unanswered (the only call WhatsApp tells a
+  // linked device reliably): like NEW_TELEGRAM_CALL, the call id in external_id
+  NEW_WHATSAPP_CALL = 19,
 }
 
 export enum FieldsOf {
@@ -55,6 +60,8 @@ export enum FieldsOf {
 @Index('IDX_event_type_created', { synchronize: false })
 @Index('IDX_event_chat_deal', { synchronize: false })
 @Index('IDX_event_chat_unreplied', { synchronize: false })
+// the dialog of a deal (messages, answers, calls) by time: «Контроль менеджеров», migration 1795920000000-pulse
+@Index('IDX_event_dialog_deal', { synchronize: false })
 @Index('IDX_event_deal_tg_message', { synchronize: false })
 // the history entries of a letter (after_state.data.id of type 9), migration 1795260000000-mail-threads
 @Index('IDX_event_email_id', { synchronize: false })

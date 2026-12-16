@@ -26,7 +26,7 @@
             v-for="badge in head.badges ?? []"
             :key="badge.key"
             class="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-1.5 py-0.5 text-[11px] font-semibold"
-            :class="badge.tone === 'danger' ? 'bg-danger-500 text-white' : 'bg-muted-200 text-muted-700 dark:bg-muted-700 dark:text-muted-100'"
+            :class="badge.tone === 'danger' ? 'bg-danger-500 text-white' : badge.tone === 'warning' ? 'bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300' : 'bg-muted-200 text-muted-700 dark:bg-muted-700 dark:text-muted-100'"
             :title="badge.title"
             :data-head-badge="badge.key"
         >

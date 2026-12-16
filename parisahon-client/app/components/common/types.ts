@@ -31,6 +31,8 @@ export interface Column<T = any> {
     mobile?: 'title' | 'show' | 'hide';
     // false: the «Колонки» picker of BaseTable cannot hide it (the name of the row and the buttons never can)
     hideable?: boolean;
+    // hidden until the user ticks it in «Колонки» (a rarely needed column: an address, a code)
+    defaultHidden?: boolean;
     headerStyle?: Record<string, any>;
     style?: {
         overwrite?: boolean; // if true will overwrite any default styles

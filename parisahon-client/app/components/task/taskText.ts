@@ -29,6 +29,26 @@ export function taskWhen(value: string | Date | null | undefined, allDay = false
     return allDay ? date : `${date} ${at.format('HH:mm')}`;
 }
 
+/**
+ * The span of a task, for its window: «вс 13.12 11:00–11:30», «сегодня 11:00–11:30», over days
+ * «пт 11.12 10:00 – пн 14.12 18:00»; an all-day task «вс 13.12» or «вс 13.12 – вт 15.12». The list and the board
+ * show the deadline alone (taskWhen of the end).
+ */
+export function taskSpan(start: string | Date | null | undefined, end: string | Date | null | undefined, allDay = false): string {
+    const from = start ? moment(start) : null;
+    if (!from?.isValid()) return taskWhen(end, allDay);
+    let till = end ? moment(end) : null;
+    if (!till?.isValid() || !till.isAfter(from)) return taskWhen(start, allDay);
+    if (allDay) {
+        // the calendar ends an all-day event at 00:00 of the day after
+        if (till.format('HH:mm:ss.SSS') === '00:00:00.000') till = till.clone().subtract(1, 'ms');
+        const first = taskWhen(from.toDate(), true);
+        return till.isSame(from, 'day') ? first : `${first} – ${taskWhen(till.toDate(), true)}`;
+    }
+    if (till.isSame(from, 'day')) return `${taskWhen(from.toDate())}–${till.format('HH:mm')}`;
+    return `${taskWhen(from.toDate())} – ${taskWhen(till.toDate())}`;
+}
+
 /** An open task whose deadline has passed. */
 export function isTaskOverdue(task: { end?: string; end_time?: string; closed_at?: string | null }): boolean {
     const end = task.end ?? task.end_time;

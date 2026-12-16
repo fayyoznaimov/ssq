@@ -26,6 +26,11 @@ import { Notification } from 'src/notification/notification.entity';
 @Index('IDX_company_inn_live', { synchronize: false })
 // the company of which a contact is the primary contact: migration 1795724000000-key-indexes
 @Index('IDX_company_primary_contact', { synchronize: false })
+// the «Ответственный» (partial, live companies): migration 1795930000000-responsible
+@Index('IDX_company_responsible', { synchronize: false })
+// the search by a part of the name / e-mail (pg_trgm, GIN): migration 1795930100000-search-trgm
+@Index('IDX_company_name_trgm', { synchronize: false })
+@Index('IDX_company_email_trgm', { synchronize: false })
 @Entity()
 export class Company {
   @PrimaryGeneratedColumn()
@@ -95,6 +100,12 @@ export class Company {
   @ManyToOne(() => User, { nullable: true, onDelete: 'SET NULL' })
   @JoinColumn({ name: 'primary_contact_id' })
   primary_contact: User;
+
+  // «Ответственный»: the manager who leads the client (the card's field, «Назначить менеджера» on the list).
+  // Empty: the lists show the responsible of the client's latest deal. Migration Responsible1795930000000.
+  @ManyToOne(() => User, { nullable: true, onDelete: 'SET NULL' })
+  @JoinColumn({ name: 'responsible_id' })
+  responsible: User | null;
 
   @ManyToOne(() => User, (user) => user.updated_companies, {
     nullable: true,

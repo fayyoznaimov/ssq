@@ -149,9 +149,13 @@ function breadCrumbs() {
         let p = last.join('/');
         const meta = router.resolve(`/${p}`).meta;
         const named = crumbTitle.value?.path === `/${p}` ? crumbTitle.value.label : null;
+        // a page for a new and an existing record (/lists/companies/new) can name the new one itself
+        const label = named || (r === 'new' && meta.verboseNew ? meta.verboseNew : meta.verbose);
+        // a view of a page under the page's own name (/tasks/kanban, /tasks/calendar: «Задачи») is one crumb,
+        // not «Задачи → Задачи»
+        if (!named && label && subRoutes.length && subRoutes[subRoutes.length - 1].label === label) continue;
         subRoutes.push({
-            // a page for a new and an existing record (/lists/companies/new) can name the new one itself
-            label: named || (r === 'new' && meta.verboseNew ? meta.verboseNew : meta.verbose),
+            label,
             to: `/${p}`,
         });
     }
@@ -160,7 +164,24 @@ function breadCrumbs() {
 </script>
 
 <style lang="css">
+    /* the crumbs stay one line: a long last crumb (the name of an open card) is cut with «…», it does not wrap
+       in three lines and run under the quick links of the card */
     .breadCrumb ul {
         margin: 0 !important;
+        overflow: hidden;
+        white-space: nowrap;
+    }
+    .breadCrumb li {
+        flex-shrink: 0;
+    }
+    .breadCrumb li:nth-last-child(2) {
+        min-width: 0;
+        flex-shrink: 1;
+    }
+    .breadCrumb li:nth-last-child(2) .nui-item-inner {
+        display: block;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
     }
 </style>

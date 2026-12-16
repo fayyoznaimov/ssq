@@ -17,6 +17,7 @@ import { ClientDealsService } from '../messenger/client-deals.service';
 import { MessengerFilterService, PHONE_KEY_SQL, keyOf } from '../messenger/messenger-filter.service';
 import { normalizePhone } from '../helper/phone';
 import { ACCOUNT_SQL, CHAT_SQL, isUniqueViolation, withChatLock } from '../messenger/message-key';
+import { MessengerCallService } from '../messenger/messenger-call.service';
 
 const STAFF = [RoleEnum.ADMIN, RoleEnum.MANAGER, RoleEnum.AGENT];
 
@@ -32,6 +33,9 @@ const STAFF = [RoleEnum.ADMIN, RoleEnum.MANAGER, RoleEnum.AGENT];
  *  - the stage's triggers «при сообщении в WhatsApp» run, like for Telegram;
  *  - the same WhatsApp message (key: the manager's account, the chat, wa_message_id — messenger/message-key.ts,
  *    a unique index) is never saved twice, in any deal, also when delivered twice at once;
+ *  - a client's call that rang out unanswered (`call`, wa_message_id = the call id) is a missed call, not a
+ *    message: only with a client the CRM knows, and the manager gets «Авто: перезвонить» (MessengerCallService);
+ *    a message the manager writes to the client closes that task;
  *  - a manager who is no longer a staff user: 410 (the service keeps the message aside).
  */
 @Injectable()
@@ -46,6 +50,7 @@ export class WhatsAppInboxService {
     private clientDeals: ClientDealsService,
     private filter: MessengerFilterService,
     private triggerService: TriggerService,
+    private calls: MessengerCallService,
   ) {}
 
   async receive(data: IncomingWhatsAppDto, options: InboxOptions = {}): Promise<InboxResult> {
@@ -71,7 +76,10 @@ export class WhatsAppInboxService {
 
     let contact = options.contact ?? (await this.findContact(phone, data.chat.wa_id));
     let createdContact = false;
+    const call = data.call ?? null;
     if (!contact) {
+      // a call from somebody who is not in the CRM: a phone has private calls (as recordings, calls.service.ts)
+      if (call) return { ...empty, reason: 'unknown_caller' };
       // written from the phone to somebody who is not in the CRM: a personal chat until the person writes back
       if (data.outgoing) return { ...empty, reason: 'outgoing_unknown' };
       if (await this.filter.knownOnly(agent.id, 'whatsapp')) return { ...empty, reason: 'unknown_contact' };
@@ -89,6 +97,22 @@ export class WhatsAppInboxService {
     }
     // the same number in Telegram, in the background
     if (contact.phone && !contact.tg_id && !data.outgoing) this.lookup.lookupLater(agent.id, contact.id);
+
+    if (call) {
+      const date = data.date ? new Date(data.date) : null;
+      const r = await this.calls.receive({
+        channel: 'whatsapp',
+        agent,
+        contact,
+        outgoing: data.outgoing,
+        key: data.wa_message_id,
+        reason: call.reason ?? null,
+        durationSec: call.duration ?? null,
+        video: Boolean(call.video),
+        date,
+      });
+      return { status: r.status, contact_id: contact.id, deal_ids: r.deal_ids, event_ids: r.event_ids, created_contact: false, created_deal: false, task_id: r.task_id };
+    }
 
     const fromUser = data.outgoing ? agent : contact;
     const toUser = data.outgoing ? contact : agent;
@@ -141,6 +165,8 @@ export class WhatsAppInboxService {
       from_user_id: fromUser.id,
     });
     if (choice.afterClose) await this.clientDeals.noteAfterClose(deal, 'WhatsApp');
+    // the manager wrote to the client: their «Авто: перезвонить» task is done (CallBackService)
+    if (data.outgoing) await this.calls.answered(contact.id);
     this.logger.log(`whatsapp message of user ${agent.id} -> contact ${contact.id}, deal ${deal.id}${choice.afterClose ? ' (closed recently)' : ''}`);
     return {
       status: 'saved',

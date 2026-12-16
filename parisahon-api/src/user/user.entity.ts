@@ -69,6 +69,11 @@ interface Permission {
 @Index('IDX_user_wa_id', ['wa_id'])
 // digits-only phone lookup of contacts (Telegram, call recordings); created by the migration
 @Index('IDX_user_phone_digits', { synchronize: false })
+// the «Ответственный» of a contact (partial, live contacts): migration 1795930000000-responsible
+@Index('IDX_user_responsible', { synchronize: false })
+// the search by a part of the name / e-mail (pg_trgm, GIN): migration 1795930100000-search-trgm
+@Index('IDX_user_username_trgm', { synchronize: false })
+@Index('IDX_user_email_trgm', { synchronize: false })
 // the last 9 digits of a contact's phone (helper/phone.ts phoneKeySql), migration 1795230000000-people-phones
 @Index('IDX_user_phone_key', { synchronize: false })
 // created by migration 1795130000000-perf-indexes (partial / expression indexes): TypeORM must leave them alone
@@ -232,6 +237,12 @@ export class User {
   })
   @JoinColumn({ name: 'created_by' })
   created_by: User;
+
+  // a contact (ctr_agent): «Ответственный», the manager who leads the client; empty — the lists show the
+  // responsible of the contact's latest deal. Not used for staff accounts. Migration Responsible1795930000000.
+  @ManyToOne(() => User, { nullable: true, onDelete: 'SET NULL' })
+  @JoinColumn({ name: 'responsible_id' })
+  responsible: User | null;
 
   @ManyToOne(() => User, (user) => user.updated_by, {
     nullable: true,

@@ -627,14 +627,17 @@ def main():
     config = client_file("app.config.ts")
     check("app.config: every analytics menu item has a subject", all(
         "subject" in config[config.index(path):config.index(path) + 120]
-        for path in ("/analytics/sales", "/analytics/managers", "/analytics/employees", "/analytics/products", "/analytics/events", "/analytics/goals", "/analytics/consolidated", "/analytics/calls")))
+        for path in ("/analytics/sales", "/analytics/managers", "/analytics/products", "/analytics/events", "/analytics/goals", "/analytics/consolidated", "/analytics/calls")))
+    employees_vue = client_file(os.path.join("pages", "analytics", "employees", "index.vue"))
+    check("«По сотрудникам» is a part of «По менеджерам» now (tasks there): its address leads there with the period, no menu item",
+          "redirect" in employees_vue and "/analytics/managers" in employees_vue and "/analytics/employees" not in config)
     check("the two stub pages (manager and event by id) are removed; nothing linked to them",
           not os.path.exists(os.path.join(CLIENT, "pages", "analytics", "managers", "[id].vue"))
           and not os.path.exists(os.path.join(CLIENT, "pages", "analytics", "events", "[id].vue")))
     calls_vue = client_file(os.path.join("pages", "analytics", "calls", "index.vue"))
     check("calls page: durations as «м:сс» / «1 ч 05 мин» from the seconds (was «0.2» minutes)",
           "clock(" in calls_vue and "spoken(" in calls_vue and "avg_duration_sec" in calls_vue)
-    for page in ("sales/index.vue", "calls/index.vue", "managers/index.vue", "employees/index.vue", "products/index.vue", "consolidated.vue"):
+    for page in ("sales/index.vue", "calls/index.vue", "managers/index.vue", "products/index.vue", "consolidated.vue", "control.vue", "index.vue"):
         text = client_file(os.path.join("pages", "analytics", *page.split("/")))
         check("%s: the one period picker (PeriodPicker + useReportPeriod)" % page, "<PeriodPicker" in text and "useReportPeriod(" in text)
     consolidated_vue = client_file(os.path.join("pages", "analytics", "consolidated.vue"))
@@ -642,6 +645,8 @@ def main():
           "Закрытые без успеха" in consolidated_vue and "item.lost_count" in consolidated_vue and "Без ответственного" in consolidated_vue)
     index_vue = client_file(os.path.join("pages", "analytics", "index.vue"))
     check("/analytics is not empty: links to the reports (SCR3-18)", "/analytics/consolidated" in index_vue and "/analytics/sales" in index_vue)
+    check("/analytics: the overview of the period against the previous one and «Требует внимания» (GET /analytics/overview)",
+          "analytics/overview" in index_vue and "data-overview-attention" in index_vue and "previous_period" in index_vue)
     goals_vue = client_file(os.path.join("pages", "analytics", "goals", "index.vue"))
     check("goals page reads the group plan from 'objectives'", "objetives" not in goals_vue and "group.objectives" in goals_vue)
 

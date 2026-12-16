@@ -758,9 +758,36 @@ watch(() => props.users, (initialUsers) => {
     if (!users.value.data.length) users.value.data = initialUsers;
 });
 
+// «Сделка» of a company (its row in the list, the quick view, the card): /deals/new?company=<id> starts
+// with that company in the form, as if it was picked in the field
+async function prefillCompany() {
+    const id = Number(route.query.company);
+    if (deal.value.id || !Number.isInteger(id) || id <= 0) return;
+    const result = await promiseResult(companyService.get<any>(String(id)).exec());
+    // not found or not his to see: the form stays empty; a company picked meanwhile stays
+    if (!result.ok || deal.value.company?.id || trim(deal.value.company?.name)) return;
+    const picked: any = { id, type: 'company', name: result.value.name, phones: [], emails: [], company: null, company_fillers: [] };
+    deal.value.company = picked;
+    await onCompanyChanged(picked);
+}
+
+// «Сделка» of a contact (its row in «Контакты», the quick view): /deals/new?contact=<id> starts with that contact
+// in the deal, as if it was picked in «Контакты» of the form
+async function prefillContact() {
+    const id = Number(route.query.contact);
+    if (deal.value.id || !Number.isInteger(id) || id <= 0) return;
+    const result = await promiseResult(userService.get<any>(String(id)).exec());
+    if (!result.ok) return;
+    if (!deal.value.ctr_agents) deal.value.ctr_agents = [];
+    if (deal.value.ctr_agents.some((agent: any) => Number(agent.id) === id)) return;
+    deal.value.ctr_agents.push(result.value);
+}
+
 onMounted(() => {
     runContacts(contactService.find({ sort: { email: 1 } }).exec());
     runDefaultStage(stagesService.get('default').exec());
+    prefillCompany();
+    prefillContact();
 });
 
 </script>

@@ -85,6 +85,12 @@ export class UpdateUserDto extends LoginUserDto {
   @Type(() => CreateUserFillerDto)
   @IsArray()
   fillers_create: CreateUserFillerDto[];
+
+  // a contact: «Ответственный» (a live employee), null = nobody, not sent = unchanged
+  @IsOptional()
+  @ValidateIf((o) => o.responsible_id !== null)
+  @IsInt()
+  responsible_id?: number | null;
 }
 
 /**

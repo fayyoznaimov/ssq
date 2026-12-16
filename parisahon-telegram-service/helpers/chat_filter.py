@@ -12,6 +12,9 @@ SERVICE_IDS = {777000, 42777, 1087968824, 136817688, 333000, 4244000}
 
 ACCEPTED_MEDIA = ("contact", "location", "voice", "audio", "document", "video", "animation", "video_note", "photo", "sticker")
 
+# reason_to_skip of a message with neither text nor media: also what a call looks like (helpers/phone_call.py)
+NO_CONTENT = "no text and no media"
+
 # chat.photo of the payload: left out when the CRM already has the client's current photo
 # (helpers/profile_photo.py decides); otherwise a file name in the uploads folder, or None (no photo)
 PHOTO_UNCHANGED = object()
@@ -57,7 +60,7 @@ def reason_to_skip(message, me_id: int) -> Optional[str]:
     if getattr(peer, "is_bot", False):
         return "bot"
     if not has_content(message):
-        return "no text and no media"
+        return NO_CONTENT
     return None
 
 

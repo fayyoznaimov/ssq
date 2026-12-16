@@ -11,7 +11,7 @@ import {
   MaxLength,
   ValidateNested,
 } from 'class-validator';
-import { IncomingFileDto } from '../../telegram/dto/incoming.message.dto';
+import { IncomingCallDto, IncomingFileDto } from '../../telegram/dto/incoming.message.dto';
 
 /** The client's chat as parisahon-whatsapp-service sees it. */
 export class WhatsAppChatDto {
@@ -80,4 +80,12 @@ export class IncomingWhatsAppDto {
   @IsOptional()
   @IsInt()
   deal_id?: number;
+
+  // a call instead of a message: a client's call that rang out unanswered (wa_message_id = the call id),
+  // recorded as NEW_WHATSAPP_CALL (messenger/messenger-call.service.ts)
+  @IsOptional()
+  @IsObject()
+  @ValidateNested()
+  @Type(() => IncomingCallDto)
+  call?: IncomingCallDto;
 }

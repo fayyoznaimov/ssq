@@ -2,7 +2,7 @@
     <div class="flex flex-col gap-6">
         <div class="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center sm:gap-4">
             <div>
-                <h1 class="text-xl">Рынок</h1>
+                <h1 class="text-xl text-muted-800 dark:text-white">Рынок</h1>
                 <h2 class="text-sm text-muted-500">Что клиенты говорят о ценах и предложениях конкурентов — только по переписке в CRM</h2>
             </div>
             <PeriodPicker v-model="period" />

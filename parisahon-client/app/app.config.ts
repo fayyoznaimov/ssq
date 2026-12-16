@@ -82,15 +82,6 @@ export default defineAppConfig({
                                 subject: "Manager-Analytics"
                             },
                             {
-                                name: "По сотрудникам",
-                                icon: {
-                                    name: "clarity:employee-group-solid",
-                                    class: "w-5 h-5"
-                                },
-                                to: "/analytics/employees",
-                                subject: "Employee-Analytics"
-                            },
-                            {
                                 name: "По товарам",
                                 icon: {
                                     name: "ph:rows",

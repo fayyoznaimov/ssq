@@ -3,7 +3,7 @@ import 'dotenv/config';
 import { APP_TIME_ZONE } from './helper/time-zone';
 import { NestFactory } from '@nestjs/core';
 import { AppModule } from './app.module';
-import { ValidationPipe } from '@nestjs/common';
+import { CrmValidationPipe } from './helper/crm-validation.pipe';
 import { SeedService } from './seed/seed.service';
 import { FileService } from './file/file.service';
 import { FileLink } from './file/file-link';
@@ -21,20 +21,10 @@ async function bootstrap() {
   app.setGlobalPrefix('/api/v1');
   app.enableCors({ origin: corsOrigin, credentials: false });
   app.getHttpAdapter().getInstance().disable('x-powered-by');
-  // `whitelist: true` is deliberately NOT enabled yet. Checked against the
-  // compiled DTOs with this very pipe: it would silently drop data that the
-  // services rely on, because three DTOs do not declare what they receive:
-  //  - company/dto/create.company.dto.ts: `users` is typed as the User entity
-  //    (no validation decorators) -> every contact arrives as {}
-  //  - company/dto/update.company.dto.ts: `users[].id` is not declared -> dropped
-  //  - trigger/dto/assign.trigger.dto.ts: ChangeFieldContents.fields has no
-  //    @Type(), DealFilter.value has no decorator -> dropped
-  // Fix those three first, then turn it on.
-  app.useGlobalPipes(
-    new ValidationPipe({
-      transform: true,
-    }),
-  );
+  // The fields a DTO does not declare: VALIDATION_WHITELIST=log (default) writes each one to the log
+  // once and lets it through, =on drops them (ValidationPipe `whitelist`), =off as before
+  // (helper/crm-validation.pipe.ts). Turn it on once the log stays quiet on real traffic.
+  app.useGlobalPipes(new CrmValidationPipe());
 
   /**
    * Seed necessary entities!

@@ -16,7 +16,10 @@ interface PickerColumn {
 
 const props = defineProps<{
     columns: PickerColumn[];
+    // the list has columns hidden for a new user: «По умолчанию» brings that set back
+    canReset?: boolean;
 }>();
+const emit = defineEmits<{ reset: [] }>();
 
 // the names of the hidden columns
 const hidden = defineModel<string[]>({ default: () => [] });
@@ -121,11 +124,16 @@ useEventListener(window, 'scroll', () => open.value && measure(), { capture: tru
                             />
                         </li>
                     </ul>
-                    <div class="flex items-center justify-between gap-2 border-t border-muted-200 px-4 py-2.5 dark:border-muted-700">
+                    <div class="flex flex-wrap items-center justify-between gap-2 border-t border-muted-200 px-4 py-2.5 dark:border-muted-700">
                         <span class="text-xs text-muted-400">Запоминается в этом браузере</span>
-                        <BaseButton size="sm" :disabled="!hiddenCount" @click="showAll">
-                            Показать все
-                        </BaseButton>
+                        <span class="flex shrink-0 items-center gap-2 whitespace-nowrap">
+                            <BaseButton v-if="props.canReset" size="sm" data-column-picker-reset @click="emit('reset')">
+                                По умолчанию
+                            </BaseButton>
+                            <BaseButton size="sm" :disabled="!hiddenCount" @click="showAll">
+                                Показать все
+                            </BaseButton>
+                        </span>
                     </div>
                 </div>
             </Transition>

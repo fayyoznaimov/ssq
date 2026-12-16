@@ -122,6 +122,8 @@
                         </div>
                     </template>
                 </TairoPopover>
+                <!-- «Мои фильтры»: whose tasks, the status, the type, the stages, the people and the order as a named set -->
+                <SavedViews page="tasks" :current="savedViewState" @apply="applySavedView" />
                 <div class="flex justify-start">
                     <!-- task types are created and changed by admin only (API: @Roles(ADMIN_LEVEL)) -->
                     <BaseDropdown
@@ -149,6 +151,10 @@
             :tasks="tasks"
             :filters="filters"
             :tasks-loading="tasksLoading"
+            :counters="counters"
+            :statuses="statuses"
+            :base-query="baseQuery"
+            :reload-key="reloadKey"
             @fetch-tasks="fetchTasks"
         />
         <TaskTypeManageModal
@@ -162,8 +168,10 @@
 <script setup lang="ts">
 import BaseButton from "~/components/base/BaseButton.vue";
 import BaseButtonGroup from "~/components/base/BaseButtonGroup.vue";
+import SavedViews, { useDefaultSavedView } from "~/components/common/SavedViews.vue";
 import TairoPopover from "~/components/tairo/TairoPopover.vue";
 import TaskTypeManageModal from "~/components/task/TaskTypeManageModal.vue";
+import { dayRange, edgesParam, type TaskCounters, type TaskDay } from "~/components/task/taskDays";
 import type { Task, TaskFilters, TaskType } from "~/types/deal";
 import type { PaginatedResponse } from "~/types/generics";
 import type { Stage } from "~/types/stage";
@@ -224,12 +232,16 @@ const listQuery = computed(() => {
     return rest;
 });
 
-/** The list filters plus the dates a link may bring: when the tasks were set and when they were done. */
+/**
+ * The list filters plus the dates a link may bring: when the tasks were set and when they were done; `day` —
+ * a quick filter of the list by the day of the board (open tasks, not overdue), '' for none.
+ */
 type ListFilters = TaskFilters & {
     createdFrom: string;
     createdTill: string;
     closedFrom: string;
     closedTill: string;
+    day: TaskDay | "";
 };
 
 const queryText = (key: string) => {
@@ -257,6 +269,7 @@ const initialFilters: ListFilters = {
     createdTill: "",
     closedFrom: queryText("closed_from"),
     closedTill: queryText("closed_till"),
+    day: (["today", "tomorrow", "thisWeek", "nextWeek", "later"].includes(queryText("day")) ? queryText("day") : "") as TaskDay | "",
 };
 
 const filters = reactive<ListFilters>({
@@ -343,13 +356,9 @@ function onNewTask() {
  */
 let viewQuery: Record<string, any> = {};
 
-function fetchTasks(view?: Record<string, any>) {
-    if (view !== undefined) viewQuery = view;
-    const query: Record<string, any> = {
-        skip: (filters.currentPage - 1) * filters.perPage,
-        limit: filters.perPage,
-        sort: filters.sortBy,
-    };
+/** Every filter but the page, the sorting, the status and the day: the counters and the board start from it. */
+function filterQuery(): Record<string, any> {
+    const query: Record<string, any> = {};
 
     if (filters.fromDate && filters.tillDate) {
         query.from_date = filters.fromDate;
@@ -376,11 +385,6 @@ function fetchTasks(view?: Record<string, any>) {
         query.created_by = filters.createdBy.map((a) => a.id);
     }
 
-    // without a status the API gives the open tasks
-    if (filters.status.value !== "open") {
-        query.type = filters.status.value;
-    }
-
     if (filters.taskType.id > 0) {
         query.type_id = filters.taskType.id;
     }
@@ -390,8 +394,51 @@ function fetchTasks(view?: Record<string, any>) {
     } else if (scope.value === "created" && currentUser.value?.id) {
         query.created_by = [currentUser.value.id];
     }
+    return query;
+}
 
-    const {all, ...viewPart} = viewQuery;
+// the board loads its columns itself from these filters; reloadKey tells it to load again (a live change)
+const baseQuery = ref<Record<string, any>>(filterQuery());
+const reloadKey = ref(0);
+
+const countersService = useService("tasks/counters", {auth: true});
+const counters = ref<TaskCounters | null>(null);
+const { refresh: refreshBadge } = useTaskBadge();
+
+/** The numbers of the quick filters: the same filters, every status at once (GET /tasks/counters). */
+async function fetchCounters(query: Record<string, any>) {
+    try {
+        counters.value = await countersService.find<TaskCounters>({...query, edges: edgesParam()}).exec();
+    } catch {
+        counters.value = null;
+    }
+}
+
+function fetchTasks(view?: Record<string, any>) {
+    if (view !== undefined) viewQuery = view;
+    const base = filterQuery();
+    baseQuery.value = base;
+    fetchCounters(base);
+    refreshBadge();
+
+    const query: Record<string, any> = {
+        ...base,
+        skip: (filters.currentPage - 1) * filters.perPage,
+        limit: filters.perPage,
+        sort: filters.sortBy,
+        // the fields the task pages show (a task with its whole deal and people was ~1.4 KB)
+        fields: "short",
+    };
+
+    // without a status the API gives the open tasks
+    if (filters.status.value !== "open") {
+        query.type = filters.status.value;
+    }
+    if (filters.day) Object.assign(query, dayRange(filters.day));
+
+    const {all, board, ...viewPart} = viewQuery;
+    // the board loads its own columns (baseQuery / reloadKey)
+    if (board) return;
     runTasks(all ? allPages({...query, ...viewPart}) : tasksService.find({...query, ...viewPart}).exec());
 }
 
@@ -415,10 +462,81 @@ async function allPages(query: Record<string, any>): Promise<PaginatedResponse<T
     return {...first, data, page_size: data.length, current_page: 1, last_page: 1};
 }
 
-watch(filters, () => fetchTasks());
-watch(scope, () => fetchTasks());
+// ---------------------------------------------------------------- «Мои фильтры»
+// what a saved set holds: only what differs from the page as it opens (an empty set cannot be saved)
+type TasksViewState = {
+    scope?: Scope;
+    status?: string;
+    type?: { id: number; name: string };
+    stages?: { id: number; name: string }[];
+    assignedTo?: { id: number; username: string }[];
+    createdBy?: { id: number; username: string }[];
+    from?: string;
+    till?: string;
+    sort?: Record<string, any>;
+};
+const DEFAULT_SORT = {end_time: 1};
+const people = (list: User[]) => list.map((u) => ({id: u.id, username: u.username}));
+
+function savedViewState(): TasksViewState {
+    const state: TasksViewState = {};
+    if (scope.value !== "mine") state.scope = scope.value;
+    if (filters.status.value !== "open") state.status = filters.status.value;
+    if (filters.taskType.id > 0) state.type = {id: filters.taskType.id, name: filters.taskType.name};
+    if (filters.stages.length) state.stages = filters.stages.map((s) => ({id: s.id, name: s.name}));
+    if (filters.assignedTo.length) state.assignedTo = people(filters.assignedTo);
+    if (filters.createdBy.length) state.createdBy = people(filters.createdBy);
+    if (filters.fromDate && filters.tillDate) {
+        state.from = filters.fromDate;
+        state.till = filters.tillDate;
+    }
+    if (JSON.stringify(filters.sortBy ?? {}) !== JSON.stringify(DEFAULT_SORT)) state.sort = {...filters.sortBy};
+    return state;
+}
+
+// while a set is put back the watchers stay quiet: the tasks then load once
+let applyingView = false;
+async function applySavedView(payload: Record<string, unknown>) {
+    const state = payload as TasksViewState;
+    const person = (p: {id: number; username: string}) =>
+        employees.value.find((e) => e.id === p.id) ?? ({id: p.id, username: p.username} as User);
+    applyingView = true;
+    scope.value = scopes.some((s) => s.value === state.scope) ? (state.scope as Scope) : "mine";
+    Object.assign(filters, {
+        ...initialFilters,
+        currentPage: 1,
+        perPage: filters.perPage,
+        fromDate: "",
+        tillDate: "",
+        closedFrom: "",
+        closedTill: "",
+        day: "",
+        status: statuses.find((s) => s.value === state.status) ?? statuses[0],
+        taskType: state.type && Number.isInteger(state.type.id)
+            ? (taskTypes.value.find((t) => t.id === state.type!.id) ?? ({id: state.type.id, name: state.type.name} as TaskType))
+            : allTaskTypes,
+        stages: Array.isArray(state.stages)
+            ? state.stages.filter((s) => Number.isInteger(s?.id)).map((s) => stages.value.find((x) => x.id === s.id) ?? ({id: s.id, name: s.name} as Stage))
+            : [],
+        assignedTo: Array.isArray(state.assignedTo) ? state.assignedTo.filter((p) => Number.isInteger(p?.id)).map(person) : [],
+        createdBy: Array.isArray(state.createdBy) ? state.createdBy.filter((p) => Number.isInteger(p?.id)).map(person) : [],
+        ...(typeof state.from === "string" && typeof state.till === "string" ? {fromDate: state.from, tillDate: state.till} : {}),
+        sortBy: state.sort && typeof state.sort === "object" ? {...state.sort} : {...DEFAULT_SORT},
+    });
+    await nextTick();
+    applyingView = false;
+    reloadKey.value += 1;
+    fetchTasks();
+}
+
+watch(filters, () => { if (!applyingView) fetchTasks(); });
+watch(scope, () => { if (!applyingView) fetchTasks(); });
 // live: tasks created / closed by others (and by triggers) show up by themselves
-useLive((changes) => { if (liveTouches(changes, "tasks")) fetchTasks(); });
+useLive((changes) => {
+    if (!liveTouches(changes, "tasks")) return;
+    reloadKey.value += 1;
+    fetchTasks();
+});
 
 function loadTaskTypes() {
     runTaskTypes(taskTypeService.find().exec()).then(() => {
@@ -426,13 +544,28 @@ function loadTaskTypes() {
     });
 }
 
-onMounted(() => {
+// the tasks open with the user's default set of «Мои фильтры», unless the address brings filters of its own
+// (the links of the desktop, the reports and the employee's card)
+const loadDefaultView = useDefaultSavedView("tasks");
+const ADDRESS_FILTERS = ["status", "scope", "user_id", "type_id", "from", "till", "closed_from", "closed_till", "day", "id"];
+let mounted = false;
+
+onMounted(async () => {
+    mounted = true;
     loadTaskTypes();
-    runStages(stageService.find().exec());
-    runUsers(staffUsers());
+    const stagesLoaded = runStages(stageService.find().exec());
+    const usersLoaded = runUsers(staffUsers());
 
     notificationCount.value = 0;
+
+    if (ADDRESS_FILTERS.some((key) => route.query[key] != null && route.query[key] !== "")) return;
+    const view = await loadDefaultView();
+    if (!mounted || !view) return;
+    // the names of the stages and the people are put back from the loaded lists
+    await Promise.allSettled([stagesLoaded, usersLoaded]);
+    if (mounted) applySavedView(view.payload);
 });
+onUnmounted(() => { mounted = false; });
 
 definePageMeta({
     authRoute: true,

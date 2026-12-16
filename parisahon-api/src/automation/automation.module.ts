@@ -6,11 +6,12 @@ import { User } from '../user/user.entity';
 import { NotificationGateWayModule } from '../gateway/notification.gateway.module';
 import { AutoTaskService } from './auto-task.service';
 import { AutopilotService } from './autopilot.service';
+import { CallBackService } from './call-back.service';
 
-/** Rules the CRM runs by itself (see AutopilotService) and the tasks they create. */
+/** Rules the CRM runs by itself (see AutopilotService, CallBackService) and the tasks they create. */
 @Module({
   imports: [TypeOrmModule.forFeature([Task, Deal, User]), NotificationGateWayModule],
-  providers: [AutoTaskService, AutopilotService],
-  exports: [AutoTaskService, AutopilotService],
+  providers: [AutoTaskService, AutopilotService, CallBackService],
+  exports: [AutoTaskService, AutopilotService, CallBackService],
 })
 export class AutomationModule {}

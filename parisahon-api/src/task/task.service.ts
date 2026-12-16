@@ -8,7 +8,7 @@ import {
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DefaultTaskRelations, Task } from './task.entity';
-import { DataSource, Repository } from 'typeorm';
+import { DataSource, Repository, SelectQueryBuilder } from 'typeorm';
 import { HelperService } from '../helper/helper.service';
 import {
   AssignToDto,
@@ -89,6 +89,22 @@ export function taskStamp(value: Date | string, withTime = true): string {
   return withTime ? `${day} ${pad(d.getHours())}:${pad(d.getMinutes())}` : day;
 }
 
+/**
+ * The starts of tomorrow, the day after it, next week and the week after it (Monday): the columns of the
+ * task board. `edges` — the client's four ISO moments (its zone); otherwise the server's zone.
+ */
+export function taskDayEdges(edges: string | undefined, now = new Date()): [Date, Date, Date, Date] {
+  const parsed = String(edges ?? '')
+    .split(',')
+    .map((part) => new Date(part.trim()))
+    .filter((d) => !Number.isNaN(d.getTime()));
+  if (parsed.length === 4) return parsed as [Date, Date, Date, Date];
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const plus = (days: number) => new Date(today.getFullYear(), today.getMonth(), today.getDate() + days);
+  const weekday = today.getDay() === 0 ? 7 : today.getDay();
+  return [plus(1), plus(2), plus(8 - weekday), plus(15 - weekday)];
+}
+
 export interface TaskPlan {
   /** the task itself when it is changed (it is not its own duplicate) */
   id?: number | null;
@@ -131,20 +147,92 @@ export class TaskService {
     private dataSource: DataSource,
   ) { }
 
-  /** `user`: the caller; everyone but admin and manager gets only the tasks they may see (task-access.ts). */
+  /**
+   * GET /tasks. `user`: the caller; everyone but admin and manager gets only the tasks they may see
+   * (task-access.ts). `fields=short`: the task with the few fields of its deal, client, people and type
+   * that the task pages show (the list, the board, the calendar) — a task with its full deal, company and
+   * three user cards was ~1.4 KB, a board of 2 500 tasks 3.6 MB in 6 requests.
+   */
   async fetchAll(query: SearchTaskDto, user?: AuthUser): Promise<PaginationResponseDto<any>> {
-    let qb = this.taskRepository.createQueryBuilder('t0');
+    const qb = this.withStatus(this.filteredTasks(query, user), query);
+    let response: PaginationResponseDto<any>;
+    if (query.fields === 'short') {
+      // every join is many-to-one: LIMIT / OFFSET on the rows themselves (skip / take made TypeORM
+      // pick the ids in a query of their own first)
+      this.withShortRelations(qb);
+      qb.offset(this.helperService.normalizeSkip(query.skip)).limit(this.helperService.normalizeLimit(query.limit));
+      response = await this.helperService.withPagination(qb, query, 't0', null, true);
+    } else {
+      response = await this.helperService.withPagination(
+        this.helperService.withRelations<any>(qb, DefaultTaskRelations, 't0', 3),
+        query,
+      );
+    }
+
+    response.data = response.data.map((task: Task) => {
+      // the list names the times start / end
+      const { start_time, end_time, ...rest } = task;
+      return {
+        ...rest,
+        start: start_time,
+        end: end_time,
+      };
+    });
+
+    return response;
+  }
+
+  /**
+   * The counters of the task pages (GET /tasks/counters): with the same filters as the list, but every
+   * status at once — open, overdue, and the open ones by day as the board groups them: «сегодня», «завтра»,
+   * «эта неделя», «следующая», «позже». `edges`: the starts of tomorrow, the day after, next week and the
+   * week after it in the user's zone (ISO, comma-separated); without them the server's zone is used.
+   */
+  async counters(query: SearchTaskDto, user?: AuthUser): Promise<Record<string, number>> {
+    const now = new Date();
+    const [tomorrow, after, nextWeek, future] = taskDayEdges(query.edges, now);
+    const day = `GREATEST(t0.start_time, :c_now)`;
+    const open = `t0.closed_at IS NULL AND t0.end_time >= :c_now`;
+    const row = await this.filteredTasks(query, user)
+      .select(`COUNT(*) FILTER (WHERE t0.closed_at IS NULL)`, 'open')
+      .addSelect(`COUNT(*) FILTER (WHERE t0.closed_at IS NULL AND t0.end_time < :c_now)`, 'overdue')
+      .addSelect(`COUNT(*) FILTER (WHERE ${open} AND ${day} < :c_tomorrow)`, 'today')
+      .addSelect(`COUNT(*) FILTER (WHERE ${open} AND ${day} >= :c_tomorrow AND ${day} < :c_after)`, 'tomorrow')
+      .addSelect(`COUNT(*) FILTER (WHERE ${open} AND ${day} >= :c_after AND ${day} < :c_next)`, 'this_week')
+      .addSelect(
+        `COUNT(*) FILTER (WHERE ${open} AND ${day} >= GREATEST(:c_after, :c_next) AND ${day} < :c_future)`,
+        'next_week',
+      )
+      .addSelect(`COUNT(*) FILTER (WHERE ${open} AND ${day} >= GREATEST(:c_after, :c_future))`, 'later')
+      .addSelect(`COUNT(*) FILTER (WHERE t0.closed_at >= :c_today)`, 'closed_today')
+      .setParameters({
+        c_now: now,
+        c_tomorrow: tomorrow,
+        c_after: after,
+        c_next: nextWeek,
+        c_future: future,
+        c_today: new Date(tomorrow.getTime() - 24 * 3600_000),
+      })
+      .getRawOne();
+    const out: Record<string, number> = {};
+    for (const [key, value] of Object.entries(row ?? {})) out[key] = Number(value ?? 0);
+    return out;
+  }
+
+  /** The WHERE of the list and of the counters: every filter but the status and the day of the board. */
+  private filteredTasks(query: SearchTaskDto, user?: AuthUser): SelectQueryBuilder<Task> {
+    const qb = this.taskRepository.createQueryBuilder('t0');
 
     if (query.type_id) {
-      qb = qb.where('t0.type_id = :type_id', { type_id: query.type_id });
+      qb.andWhere('t0.type_id = :type_id', { type_id: query.type_id });
     }
 
     if (query.deal_id) {
-      qb = qb.andWhere('t0.deal_id = :deal_id', { deal_id: query.deal_id });
+      qb.andWhere('t0.deal_id = :deal_id', { deal_id: query.deal_id });
     }
 
     if (query.company_id) {
-      qb = qb.andWhere(
+      qb.andWhere(
         `(t0.company_id = :company_id
           OR t0.deal_id IN (SELECT cd.id FROM deal cd WHERE cd.company_id = :company_id)
           OR t0.ctr_agent_id IN (SELECT cu.id FROM "user" cu WHERE cu.company_id = :company_id AND cu.role = :contact_role))`,
@@ -153,36 +241,35 @@ export class TaskService {
     }
 
     if (query.ctr_agent_id) {
-      qb = qb.andWhere(
+      qb.andWhere(
         `(t0.ctr_agent_id = :ctr_agent_id
           OR t0.deal_id IN (SELECT du."dealId" FROM deal_user du WHERE du."userId" = :ctr_agent_id))`,
         { ctr_agent_id: query.ctr_agent_id },
       );
     }
 
+    // the stage of the task's deal (a sub-query: the joins of the response stay as they are)
     if (query.stage_ids) {
-      qb = qb
-        .leftJoinAndSelect('t0.deal', 't1')
-        .andWhere('t1.stage_id IN (:...stage_ids)', {
-          stage_ids: query.stage_ids,
-        });
+      qb.andWhere('t0.deal_id IN (SELECT sd.id FROM deal sd WHERE sd.stage_id IN (:...stage_ids))', {
+        stage_ids: query.stage_ids,
+      });
     }
 
     if (query.assigned_to && query.assigned_to.length > 0) {
-      qb = qb.andWhere('t0.agent_id IN (:...user_ids)', {
+      qb.andWhere('t0.agent_id IN (:...user_ids)', {
         user_ids: query.assigned_to,
       });
     }
 
     if (query.created_by && query.created_by.length > 0) {
-      qb = qb.andWhere('t0.created_by IN (:...creator_ids)', {
+      qb.andWhere('t0.created_by IN (:...creator_ids)', {
         creator_ids: query.created_by,
       });
     }
 
     // "Мои": assigned to me or to my group
     if (user && ['true', '1'].includes(String(query.mine ?? '').toLowerCase())) {
-      qb = qb.andWhere(
+      qb.andWhere(
         user.group_id != null
           ? '(t0.agent_id = :mine_user OR t0.group_id = :mine_group)'
           : 't0.agent_id = :mine_user',
@@ -193,22 +280,19 @@ export class TaskService {
     // a plain end date means the whole day (the list sends dates, the calendar the end of its view)
     const tillDate = isPlainDate(query.till_date) ? `${query.till_date} 23:59:59.999` : query.till_date;
     if (query.from_date && query.till_date) {
-      qb = qb.andWhere(
-        '(t0.start_time, t0.end_time) OVERLAPS (:requested_start_time, :requested_end_time)',
-        {
-          requested_start_time: query.from_date,
-          requested_end_time: tillDate,
-        },
-      );
+      qb.andWhere('(t0.start_time, t0.end_time) OVERLAPS (:requested_start_time, :requested_end_time)', {
+        requested_start_time: query.from_date,
+        requested_end_time: tillDate,
+      });
     } else {
       if (query.from_date) {
-        qb = qb.andWhere('t0.end_time >= :from_date', {
+        qb.andWhere('t0.end_time >= :from_date', {
           from_date: query.from_date,
         });
       }
 
       if (query.till_date) {
-        qb = qb.andWhere('t0.start_time <= :till_date', {
+        qb.andWhere('t0.start_time <= :till_date', {
           till_date: tillDate,
         });
       }
@@ -216,67 +300,139 @@ export class TaskService {
 
     // when the tasks were set (the list's «Создана»)
     if (query.created_from) {
-      qb = qb.andWhere('t0.created_at >= :created_from', { created_from: query.created_from });
+      qb.andWhere('t0.created_at >= :created_from', { created_from: query.created_from });
     }
     if (query.created_till) {
-      qb = qb.andWhere('t0.created_at <= :created_till', {
+      qb.andWhere('t0.created_at <= :created_till', {
         created_till: isPlainDate(query.created_till) ? `${query.created_till} 23:59:59.999` : query.created_till,
       });
     }
 
     // when the tasks were done (the desktop counts the closed tasks of its period by this)
     if (query.closed_from) {
-      qb = qb.andWhere('t0.closed_at >= :closed_from', { closed_from: query.closed_from });
+      qb.andWhere('t0.closed_at >= :closed_from', { closed_from: query.closed_from });
     }
     if (query.closed_till) {
-      qb = qb.andWhere('t0.closed_at <= :closed_till', {
+      qb.andWhere('t0.closed_at <= :closed_till', {
         closed_till: isPlainDate(query.closed_till) ? `${query.closed_till} 23:59:59.999` : query.closed_till,
       });
     }
 
+    // Tasks of a deal, company or contact in the trash stay in the database, but are not listed (task-shown.ts)
+    qb.andWhere(taskShownSql('t0'));
+
+    const visible = taskVisibilitySql(user, 't0');
+    if (visible) {
+      qb.andWhere(visible.sql, visible.params);
+    }
+    return qb;
+  }
+
+  /**
+   * The status (query.type) and the day of the board: `day_from` / `day_till` — the open tasks not
+   * overdue whose day is in [day_from, day_till); a task's day is its start, or today once it has started
+   * (as the board and the counters group them).
+   */
+  private withStatus(qb: SelectQueryBuilder<Task>, query: SearchTaskDto): SelectQueryBuilder<Task> {
+    const now = new Date();
     switch (query.type) {
       case TaskType.CLOSED:
-        qb = qb.andWhere('t0.closed_at IS NOT NULL');
+        qb.andWhere('t0.closed_at IS NOT NULL');
         break;
       case TaskType.OVERDUE:
-        qb = qb.andWhere('t0.end_time < :current_time AND t0.closed_at IS NULL', { current_time: new Date() });
+        qb.andWhere('t0.end_time < :current_time AND t0.closed_at IS NULL', { current_time: now });
         break;
       case TaskType.UPCOMING:
-        qb = qb.andWhere('t0.end_time >= :current_time AND t0.closed_at IS NULL', { current_time: new Date() });
+        qb.andWhere('t0.end_time >= :current_time AND t0.closed_at IS NULL', { current_time: now });
         break;
       case TaskType.ALL:
         break;
       default:
         // no status (the deal page, older clients) or "open"
-        qb = qb.andWhere('t0.closed_at IS NULL');
+        qb.andWhere('t0.closed_at IS NULL');
     }
-
-    // Tasks of a deal, company or contact in the trash stay in the database, but are not listed (task-shown.ts)
-    qb = qb.andWhere(taskShownSql('t0'));
-
-    const visible = taskVisibilitySql(user, 't0');
-    if (visible) {
-      qb = qb.andWhere(visible.sql, visible.params);
+    if (query.day_from || query.day_till) {
+      qb.andWhere('t0.closed_at IS NULL AND t0.end_time >= :day_now', { day_now: now });
+      if (query.day_from) {
+        qb.andWhere('GREATEST(t0.start_time, :day_now) >= :day_from', { day_from: new Date(query.day_from) });
+      }
+      if (query.day_till) {
+        qb.andWhere('GREATEST(t0.start_time, :day_now) < :day_till', { day_till: new Date(query.day_till) });
+      }
     }
+    return qb;
+  }
 
-    const response = await this.helperService.withPagination(
-      this.helperService.withRelations<any>(qb, DefaultTaskRelations, 't0', 3),
-      query,
-    );
+  /** `fields=short`: what the task pages show of the deal, the client, the people and the type. */
+  private withShortRelations(qb: SelectQueryBuilder<Task>): SelectQueryBuilder<Task> {
+    return qb
+      .leftJoin('t0.deal', 'sd')
+      .addSelect(['sd.id', 'sd.label', 'sd.display_id', 'sd.closed_at'])
+      .leftJoin('sd.company', 'sdc')
+      .addSelect(['sdc.id', 'sdc.name'])
+      .leftJoin('t0.company', 'sc')
+      .addSelect(['sc.id', 'sc.name', 'sc.phone'])
+      .leftJoin('t0.ctr_agent', 'sca')
+      .addSelect(['sca.id', 'sca.username', 'sca.phone'])
+      .leftJoin('sca.company', 'scac')
+      .addSelect(['scac.id', 'scac.name'])
+      .leftJoin('t0.agent', 'sa')
+      .addSelect(['sa.id', 'sa.username'])
+      .leftJoin('t0.group', 'sg')
+      .addSelect(['sg.id', 'sg.name'])
+      .leftJoin('t0.created_by', 'scb')
+      .addSelect(['scb.id', 'scb.username'])
+      .leftJoin('t0.type', 'st')
+      .addSelect(['st.id', 'st.name']);
+  }
 
-    response.data = response.data.map((task: Task) => {
-      // Destructure the user object to get the start_time and end_time properties
-      const { start_time, end_time, ...rest } = task;
+  /**
+   * The right to change one task (as RecordAccessGuard('task', 'update') checks it for PATCH /tasks/:id):
+   * 404 when the user does not see it, 403 when they may not change it.
+   */
+  async assertMayChange(id: number, user: AuthUser): Promise<void> {
+    await this.getVisibleById(id, user);
+    const access = new Access(user);
+    if (access.isManager) return;
+    const row = (
+      await this.dataSource.query(
+        `SELECT t.agent_id, t.group_id, t."createdById" AS created_by, a.group_id AS agent_group, c.group_id AS creator_group
+           FROM task t LEFT JOIN "user" a ON a.id = t.agent_id LEFT JOIN "user" c ON c.id = t."createdById"
+          WHERE t.id = $1`,
+        [id],
+      )
+    )[0];
+    if (!row) throw new NotFoundException(`Task with id ${id} does not exist!`);
+    if (!access.allowsTask('update', row.agent_id, row.group_id, row.created_by, [row.agent_group, row.creator_group])) {
+      throw new ForbiddenException('No right to change this task');
+    }
+  }
 
-      // Rename properties and return the modified user object
-      return {
-        ...rest,
-        start: start_time,
-        end: end_time,
-      };
-    });
-
-    return response;
+  /**
+   * The new times of a task moved to the day `day` (YYYY-MM-DD, the CRM's zone): the same time of day and
+   * the same length; an all-day task stays all day. Moved to today at a time already gone (an overdue card
+   * dropped on «Сегодня» of the board in the afternoon), it starts now instead — the next five minutes, at least
+   * half an hour long — rather than being refused as a time in the past or landing among the overdue again.
+   */
+  movedTimes(task: Task, day: string, now = new Date()): { start_time: Date; end_time: Date; allDay: boolean } {
+    const target = toTaskDate(day);
+    const start = new Date(task.start_time);
+    const end = new Date(task.end_time);
+    if (task.allDay) {
+      const [first, last0] = allDaySpan(start, end);
+      // whole days after the first one (the last day ends at 23:59)
+      const days = Math.max(0, Math.floor((last0.getTime() - first.getTime()) / 86400000));
+      const last = new Date(target.getFullYear(), target.getMonth(), target.getDate() + days, 23, 59);
+      return { start_time: target, end_time: last, allDay: true };
+    }
+    const length = Math.max(0, end.getTime() - start.getTime());
+    const from = new Date(target.getFullYear(), target.getMonth(), target.getDate(), start.getHours(), start.getMinutes());
+    if (target.toDateString() === now.toDateString() && from.getTime() + length <= now.getTime()) {
+      const step = 5 * 60_000;
+      const soon = new Date(Math.ceil(now.getTime() / step) * step);
+      return { start_time: soon, end_time: new Date(soon.getTime() + Math.max(length, 30 * 60_000)), allDay: false };
+    }
+    return { start_time: from, end_time: new Date(from.getTime() + length), allDay: false };
   }
 
   async getById(id: number): Promise<Task> {

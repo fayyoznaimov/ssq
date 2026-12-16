@@ -5,6 +5,10 @@ export type TaskStats = {
   tasks_closed: string;
   active_tasks: string;
   deals_without_tasks: string;
+  // open deals where nothing happened longer than their stage allows (the deals list «Застрявшие»)
+  stuck_deals?: string;
+  // clients waiting for an answer longer than the norm (null: could not be counted)
+  waiting_clients?: string | null;
   outgoing_calls: string;
   incoming_calls: string;
   succesfull_deals: string;
@@ -77,6 +81,8 @@ export type DealStats = {
     deal_count: number;
     average_time_in_stage: number | null;
     stage_time_count?: number;
+    // deals of the period that have been in the stage, now or before (the funnel)
+    reached_count?: number;
     total_deal_budget: number;
   }[];
 }
@@ -123,7 +129,8 @@ export type ConsolidatedStats = {
       lost_deal_budget: number;
     };
     stage_stats: {
-      id: number;
+      // null: «Другие воронки» (deals of the period in a pipeline that is not active)
+      id: number | null;
       name: string;
       deal_count_in_stage: string;
       total_budget_in_stage: string;

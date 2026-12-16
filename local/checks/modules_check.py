@@ -1034,11 +1034,61 @@ def main():
           "taskWhen(item.end" in tasks_list_vue and "'!text-red-600'" not in tasks_list_vue and 'label="Создана"' in tasks_list_vue)
     kanban_vue = client_file(os.path.join("pages", "tasks", "kanban.vue"))
     calendar_vue = client_file(os.path.join("pages", "tasks", "calendar.vue"))
-    check("SCR11: the board and the calendar load every page of their tasks (all: true), not the list's 25",
-          "all: true" in kanban_vue and "all: true" in calendar_vue and "async function allPages(" in client_file("pages/tasks.vue"))
+    check("SCR11: the calendar loads every page of its days (all: true); the board loads each column itself "
+          "(its day, light tasks, the first 30, «Показать ещё») instead of every open task",
+          "all: true" in calendar_vue and "async function allPages(" in client_file("pages/tasks.vue")
+          and "dayRange(" in kanban_vue and "fields: 'short'" in kanban_vue and "type = 'overdue'" in kanban_vue and "@more=" in kanban_vue)
     column_vue = client_file(os.path.join("components", "task", "TaskColumn.vue"))
-    check("SCR12: the board cards say «1 задача / 3 задачи / 10 задач» and show the time without seconds",
-          "tasksCount(tasks.length)" in column_vue and "toLocaleString('ru')" not in column_vue)
+    check("SCR12: the board cards say «1 задача / 3 задачи / 10 задач» of the whole column (the server's count) and show the time without seconds",
+          "tasksCount(count)" in column_vue and "props.total ?? props.tasks.length" in column_vue and "toLocaleString('ru')" not in column_vue
+          and "Показать ещё" in column_vue)
+
+    # BOARD-1: a card dragged to another column of the board (a computer) gets the column's day
+    days_ts = client_file(os.path.join("components", "task", "taskDays.ts"))
+    check("BOARD-1: a card dropped on another column moves to its day by POST /tasks/bulk (move, dropDay); the two columns load "
+          "again and the menu number follows; a refused move goes back with a toast; a phone does not drag",
+          "bulkService.create" in kanban_vue and "action: 'move'" in kanban_vue and "dropDay(target.id)" in kanban_vue
+          and "loadColumn(source), loadColumn(target)" in kanban_vue and "refreshBadge()" in kanban_vue
+          and "Задача не перенесена" in kanban_vue and "useMediaQuery('(max-width: 639px)')" in kanban_vue
+          and ':draggable="!isPhone"' in kanban_vue and ':disabled="!draggable"' in column_vue)
+    check("BOARD-1: the drop is highlighted (data-drop-column, the day of the column, the column under the card); «Просрочено» "
+          "takes no drop, «Эта неделя» only while the day after tomorrow is this week",
+          'data-drop-column' in column_vue and 'data-drop-day' in column_vue and "put: () => dropDay(props.type) !== null" in column_vue
+          and "@dragover.capture=" in kanban_vue and ':over="drag.over === column.id"' in kanban_vue
+          and "case 'thisWeek': return edges.after.isBefore(edges.nextWeek) ? day(edges.after) : null;" in days_ts
+          and "default: return null;" in days_ts)
+    # ... a drop on «Сегодня» keeps the time of day; a time already gone today starts now (it was refused as TASK_IN_PAST).
+    # Skipped in the first 40 minutes of the day (00:00-00:30 has not gone yet) and in the last 40 (the next 5 minutes may be tomorrow).
+    t_drop = int(scalar(
+        "INSERT INTO task (label, start_time, end_time, type_id, agent_id, \"createdById\") VALUES ('%s-task-drop', "
+        "date_trunc('day', now()) + interval '1 day', date_trunc('day', now()) + interval '1 day 30 minutes', %d, %d, %d) RETURNING id"
+        % (P, task_type_id, admin_id, admin_id)))
+    if scalar("SELECT now() - date_trunc('day', now()) BETWEEN interval '40 minutes' AND interval '23 hours 20 minutes'") == "t":
+        status, body = http("POST", "/tasks/bulk", {"ids": [t_drop], "action": "move", "day": scalar("SELECT to_char(now(), 'YYYY-MM-DD')")})
+        row = sql("SELECT start_time::date = now()::date, end_time > now(), extract(epoch FROM end_time - start_time)::int, "
+                  "start_time BETWEEN now() - interval '1 minute' AND now() + interval '6 minutes' FROM task WHERE id = %d" % t_drop)
+        check("BOARD-1: POST /tasks/bulk move to today of a task whose time of day is gone -> it starts now (the next 5 minutes), "
+              "30 minutes long, not overdue",
+              status in (200, 201) and (body or {}).get("done") == 1 and row == [["t", "t", "1800", "t"]], (status, body, row))
+    sql("DELETE FROM event WHERE task_id = %d; DELETE FROM task WHERE id = %d" % (t_drop, t_drop))
+
+    # BOARD-2: one meaning of the time shown — the card shows the deadline as the list does, the result window the interval
+    result_vue = client_file(os.path.join("components", "task", "TaskResultModal.vue"))
+    check("BOARD-2: the board card shows the deadline (taskWhen of the end, «просрочено на …»), the result window the interval",
+          "taskWhen(task.end, task.allDay)" in column_vue and "taskWhen(task.start" not in column_vue and "overdueText(task)" in column_vue
+          and "taskSpan(task.start, task.end, task.allDay)" in result_vue and "taskWhen(task.start" not in result_vue)
+
+    # BOARD-3: «Выполнить и следующая» — a queue of the day
+    check("BOARD-3: «Выполнить и следующая» closes the task and opens my next one of today (the overdue first, by the deadline); "
+          "none left — «Задачи на сегодня закончились»; the result field is new for every task",
+          "data-task-next" in result_vue and "queueQuery()" in result_vue and "Задачи на сегодня закончились" in result_vue
+          and ':key="task?.id"' in result_vue and "mine: true" in days_ts and "sort: { end_time: 1 }" in days_ts)
+
+    # BOARD-4: the crumbs of the three views are those of the list
+    layout_vue = client_file(os.path.join("components", "tairo", "TairoCollapseLayout.vue"))
+    check("BOARD-4: the board and the calendar read «Панель управления → Задачи» as the list (not «Задачи → Задачи», «→ Календарь»)",
+          "subRoutes[subRoutes.length - 1].label === label" in layout_vue and "verbose: 'Задачи'" in calendar_vue
+          and "verbose: 'Календарь'" not in calendar_vue and "verbose:" not in kanban_vue)
 
     # TASK-3: an agent with "own" rights does not read or link other people's deals through tasks
     own = {"view": 1, "create": 3, "update": 1, "delete": 1, "export": 0}
@@ -1099,6 +1149,12 @@ def main():
     check("ACL-13: ... and a task for that colleague -> 201", status == 201, "%s %s" % (status, message_of((status, body))))
     status, _ = http("PATCH", "/tasks/%d" % t_loose, {"label": "%s-task-loose hacked" % P}, token=agent2["token"])
     check("ACL-13: ... but not a task of someone outside the group -> 403/404", status in (403, 404), status)
+    # the board says why a dropped card went back: the reason of POST /tasks/bulk is Russian (it was «No right to change this task»)
+    status, body = http("POST", "/tasks/bulk", {"ids": [t_loose], "action": "move", "day": tomorrow_day}, token=agent2["token"])
+    failed = ((body or {}).get("failed") or []) if isinstance(body, dict) else []
+    check("BOARD-1: a move of a task the user may not change -> in failed with a Russian reason, the task keeps its time",
+          status in (200, 201) and [f.get("id") for f in failed] == [t_loose] and re.search("[А-Яа-яЁё]", failed[0].get("message") or "")
+          and scalar("SELECT start_time = '%s' FROM task WHERE id = %d" % (ts(now + 24 * hour), t_loose)) == "t", (status, body))
     sql("DELETE FROM event WHERE task_id IN (%d, %d); DELETE FROM task WHERE id IN (%d, %d)" % (t_loose, t_colleague, t_loose, t_colleague))
 
     # TASK-10: linkables find Cyrillic names, not deleted records, within the rights

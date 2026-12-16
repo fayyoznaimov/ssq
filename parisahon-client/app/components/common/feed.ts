@@ -23,6 +23,7 @@ export function channelOf(event: any): Channel | null {
         case DealEventType.NewTelegramCall:
             return 'telegram';
         case DealEventType.NewWhatsAppMessage:
+        case DealEventType.NewWhatsAppCall:
             return 'whatsapp';
         case DealEventType.NewEmail:
             return 'email';
@@ -62,12 +63,18 @@ export function messageKey(event: any): string | null {
                 : null;
         case DealEventType.NewWhatsAppMessage:
             return event.external_id ? `wa:${event.external_id}:${isOutgoing(event)}` : null;
+        case DealEventType.NewWhatsAppCall:
+            return event.external_id ? `wa-call:${event.external_id}` : null;
         case DealEventType.NewEmail: {
             const id = event.after_state?.data?.id;
             return id ? `mail:${id}` : null;
         }
         case DealEventType.NewCallRecording:
         case DealEventType.NewTelegramCall: {
+            // a call of the Telegram listener (no recording): the account, the chat and the message
+            if (event.type === DealEventType.NewTelegramCall && !event.after_state?.path && event.tg_message_id) {
+                return `tg-call:${event.tg_message_id}:${event.originated_by?.id ?? ''}:${event.target_user?.id ?? ''}`;
+            }
             const path = event.after_state?.path;
             // without the signature of the link (it changes every hour): the same call is one row
             return path ? `call:${String(path).split('?')[0]}` : null;

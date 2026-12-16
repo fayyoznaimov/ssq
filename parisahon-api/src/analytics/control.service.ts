@@ -77,6 +77,7 @@ interface Waiting {
   type: number;
   asked_at: Date;
   text: string | null;
+  contact_id: number | null;
   contact_name: string | null;
 }
 
@@ -187,46 +188,51 @@ export class ControlService implements OnModuleInit, OnModuleDestroy {
   /**
    * The turns that started in the period, with their answers, which may come later (also after
    * the end of the period: a past period does not show answered clients as unanswered).
+   *
+   * Only the client messages of the period are read; for each one the message before it in the
+   * deal (does it start a turn?) and the first answer after it are looked up by the index of the
+   * deal's dialog (IDX_event_dialog_deal). The old query numbered every message of every deal of all
+   * time and then scanned that list for every turn: a month took ~30 s on 67 000 messages, a quarter
+   * hit the statement timeout. The event types are written into the SQL as numbers so the partial
+   * index is used whatever the plan.
    */
   private async turns(q: ControlQuery): Promise<Turn[]> {
+    const chat = CHAT_TYPES.join(', ');
+    const dialog = ANSWER_TYPES.join(', ');
     return this.dataSource.query(
-      `WITH msg AS (
-         SELECT e.id, e.deal_id, e.type, e.outgoing, e.created_at,
-                -- the author of an answer: the sender; of a call, the employee on it (an outgoing call
-                -- is the manager's, user_id; older rows kept the manager as target_user)
-                CASE WHEN au.role IN ('admin', 'manager', 'agent') THEN au.id
-                     WHEN tu.role IN ('admin', 'manager', 'agent') THEN tu.id END AS author_id,
-                COALESCE(e.after_state->>'message', e.after_state->>'text', e.after_state->'data'->>'subject') AS text,
-                LAG(e.outgoing) OVER (PARTITION BY e.deal_id ORDER BY e.created_at, e.id) AS prev_out,
-                ROW_NUMBER() OVER (PARTITION BY e.deal_id ORDER BY e.created_at, e.id) AS n
-           FROM event e
-           JOIN deal d ON d.id = e.deal_id AND d.deleted_at IS NULL
-           LEFT JOIN "user" au ON au.id = e.user_id
-           LEFT JOIN "user" tu ON tu.id = e.target_user_id AND e.type = ${EventTypes.NEW_CALL_RECORDING}
-          WHERE ${clientMessageSql('e', '$1')} OR ${answerSql('e', '$4')}
-       ),
-       starts AS (
-         SELECT * FROM msg WHERE NOT outgoing AND (prev_out IS NULL OR prev_out)
-       )
-       SELECT s.id, s.deal_id, d.label AS deal_label, d.agent_id AS deal_agent_id, s.type, s.created_at AS asked_at,
-              LEFT(s.text, 300) AS text, s.n = 1 AS first_of_deal,
-              ans.created_at AS answered_at, ans.author_id AS answered_by,
-              cu.username AS contact_name
-         FROM starts s
-         JOIN deal d ON d.id = s.deal_id
+      `SELECT s.id, s.deal_id, d.label AS deal_label, d.agent_id AS deal_agent_id, s.type, s.created_at AS asked_at,
+              LEFT(COALESCE(s.after_state->>'message', s.after_state->>'text', s.after_state->'data'->>'subject'), 300) AS text,
+              prev.found IS NULL AS first_of_deal,
+              ans.created_at AS answered_at,
+              -- the author of an answer: the sender; of a call, the employee on it (an outgoing call
+              -- is the manager's, user_id; older rows kept the manager as target_user)
+              CASE WHEN au.role IN ('admin', 'manager', 'agent') THEN au.id
+                   WHEN tu.role IN ('admin', 'manager', 'agent') THEN tu.id END AS answered_by,
+              (SELECT u.username FROM "user" u
+                WHERE u.id IN (s.target_user_id, s.user_id) AND u.role = 'ctr_agent' LIMIT 1) AS contact_name
+         FROM event s
+         JOIN deal d ON d.id = s.deal_id AND d.deleted_at IS NULL
+         -- the message before: a turn starts when there is none or it was the manager's
          LEFT JOIN LATERAL (
-           SELECT m.created_at, m.author_id FROM msg m
-            WHERE m.deal_id = s.deal_id AND m.outgoing AND (m.created_at, m.id) > (s.created_at, s.id)
+           SELECT 1 AS found, p.outgoing FROM event p
+            WHERE p.deal_id = s.deal_id AND p.type IN (${dialog})
+              AND (p.outgoing OR p.type IN (${chat}))
+              AND p.created_at <= s.created_at AND (p.created_at, p.id) < (s.created_at, s.id)
+            ORDER BY p.created_at DESC, p.id DESC LIMIT 1
+         ) prev ON TRUE
+         LEFT JOIN LATERAL (
+           SELECT m.created_at, m.user_id, m.target_user_id, m.type FROM event m
+            WHERE m.deal_id = s.deal_id AND m.type IN (${dialog}) AND m.outgoing
+              AND m.created_at >= s.created_at AND (m.created_at, m.id) > (s.created_at, s.id)
             ORDER BY m.created_at, m.id LIMIT 1
          ) ans ON TRUE
-         LEFT JOIN event se ON se.id = s.id
-         LEFT JOIN LATERAL (
-           SELECT u.username FROM "user" u
-            WHERE u.id IN (se.target_user_id, se.user_id) AND u.role = 'ctr_agent' LIMIT 1
-         ) cu ON TRUE
-        WHERE s.created_at >= $2 AND s.created_at < $3
+         LEFT JOIN "user" au ON au.id = ans.user_id
+         LEFT JOIN "user" tu ON tu.id = ans.target_user_id AND ans.type = ${EventTypes.NEW_CALL_RECORDING}
+        WHERE s.type IN (${chat}) AND NOT s.outgoing AND s.deal_id IS NOT NULL
+          AND s.created_at >= $1 AND s.created_at < $2
+          AND (prev.found IS NULL OR prev.outgoing)
         ORDER BY s.created_at`,
-      [CHAT_TYPES, q.from, q.till, ANSWER_TYPES],
+      [q.from, q.till],
     );
   }
 
@@ -240,8 +246,7 @@ export class ControlService implements OnModuleInit, OnModuleDestroy {
     return this.dataSource.query(
       `SELECT d.id AS deal_id, d.label AS deal_label, d.agent_id AS deal_agent_id, q.type, q.created_at AS asked_at,
               LEFT(COALESCE(q.after_state->>'message', q.after_state->>'text', q.after_state->'data'->>'subject'), 300) AS text,
-              (SELECT u.username FROM "user" u
-                WHERE u.id IN (q.target_user_id, q.user_id) AND u.role = 'ctr_agent' LIMIT 1) AS contact_name
+              cu.id AS contact_id, cu.username AS contact_name
          FROM deal d
          LEFT JOIN deal_stage s ON s.id = d.stage_id
          JOIN LATERAL (
@@ -251,12 +256,37 @@ export class ControlService implements OnModuleInit, OnModuleDestroy {
                                             WHERE o.deal_id = d.id AND ${answerSql('o', '$2')}), '-infinity')
             ORDER BY e.created_at, e.id LIMIT 1
          ) q ON TRUE
+         LEFT JOIN LATERAL (
+           SELECT u.id, u.username FROM "user" u
+            WHERE u.id IN (q.target_user_id, q.user_id) AND u.role = 'ctr_agent' LIMIT 1
+         ) cu ON TRUE
         WHERE d.deleted_at IS NULL AND d.closed_at IS NULL AND NOT (COALESCE(s.kind, '') = ANY($3))
           AND q.created_at > now() - make_interval(days => $4::int)
           AND d.id IN (SELECT r.deal_id FROM event r
                         WHERE ${clientMessageSql('r', '$1')} AND r.created_at > now() - make_interval(days => $4::int))`,
       [CHAT_TYPES, ANSWER_TYPES, closedStages, days],
     );
+  }
+
+  /**
+   * «Клиенты ждут ответа» of the desktop: how many clients wait for an answer now longer than the norm, by the
+   * rule of «Ждут ответа сейчас» of the report (work hours, past the SLA and `waitingHours`), one per client,
+   * of the deals led by `agentIds` (null — everybody).
+   */
+  async waitingClientCount(agentIds: number[] | null, waitingHours = 2): Promise<number> {
+    const schedule = new WorkSchedule();
+    const now = new Date();
+    const sla = Number(process.env.CONTROL_SLA_MINUTES || 15) * 60;
+    const waitLimit = waitingHours * 3600;
+    const rows = await this.waitingNow(CLOSING_STAGE_KINDS);
+    const clients = new Set<string>();
+    for (const w of rows) {
+      if (agentIds && !agentIds.includes(Number(w.deal_agent_id))) continue;
+      const wait = schedule.seconds(new Date(w.asked_at), now);
+      if (wait <= sla || wait < waitLimit) continue;
+      clients.add(w.contact_id ? `c${w.contact_id}` : `d${w.deal_id}`);
+    }
+    return clients.size;
   }
 
   async report(q: ControlQuery) {
@@ -346,20 +376,27 @@ export class ControlService implements OnModuleInit, OnModuleDestroy {
       }
     }
 
-    // who waits now, whatever the period
-    const waiting: any[] = [];
+    // who waits now, whatever the period: one line per client (a client who wrote in several deals
+    // is shown once, at the longest wait, with the number of their deals that wait)
+    const byClient = new Map<string, any>();
     for (const w of waitingRows) {
       if (q.agentId && w.deal_agent_id !== q.agentId) continue;
       const wait = schedule.seconds(new Date(w.asked_at), now);
       if (wait <= sla || wait < waitLimit) continue;
       const s = staff.find((x: any) => x.id === w.deal_agent_id);
-      waiting.push({
-        deal_id: w.deal_id, deal_label: w.deal_label, contact_name: w.contact_name,
+      const key = w.contact_id ? `c${w.contact_id}` : `d${w.deal_id}`;
+      const seen = byClient.get(key);
+      if (seen) {
+        seen.deals += 1;
+        if (wait <= seen.waiting_seconds) continue;
+      }
+      byClient.set(key, {
+        deal_id: w.deal_id, deal_label: w.deal_label, contact_id: w.contact_id, contact_name: w.contact_name,
         channel: CHANNEL[w.type] ?? 'other', text: w.text, agent_id: w.deal_agent_id,
-        agent_name: s?.username ?? null, asked_at: w.asked_at, waiting_seconds: wait,
+        agent_name: s?.username ?? null, asked_at: w.asked_at, waiting_seconds: wait, deals: seen?.deals ?? 1,
       });
     }
-    waiting.sort((a, b) => b.waiting_seconds - a.waiting_seconds);
+    const waiting = [...byClient.values()].sort((a, b) => b.waiting_seconds - a.waiting_seconds);
 
     const agents = [...byAgent.values()]
       .map((r) => ({

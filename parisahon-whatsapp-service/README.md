@@ -76,8 +76,14 @@ The QR string is the raw content of the code; the client renders it (any QR libr
   when `FFMPEG_BIN` is set (else `.ogg`). Files over `MAX_FILE_MB` are not downloaded: a note
   `[видео «…» больше 50 МБ — не сохранён]` goes into the text, as does `[… не удалось скачать из WhatsApp]`.
 - The API answers `201 {status:'saved'|'duplicate'|'ignored'}`; on `ignored` the saved files are removed.
+- A client's 1:1 call that rang out unanswered is posted as a missed call: `wa_message_id` = the call id,
+  `text: ''`, `call: {reason: 'timeout', video}` (the CRM records it and gives the manager «Перезвонить»).
+  It is the only call a linked device learns reliably: Baileys makes a message of `<terminate reason="timeout">`
+  (stub `CALL_MISSED_VOICE` / `CALL_MISSED_VIDEO`); a caller who hangs up before that, a declined call
+  and calls that were answered look the same to WhatsApp Web (a plain `terminate`) and are not posted.
+  A LID-addressed caller's phone comes from the `<call>` stanza (`caller_pn`).
 - Not recorded: groups, status, broadcast lists, channels, bots, the chat with yourself, reactions,
-  edits, deletions and other protocol messages, poll votes, calls, empty messages, messages sent by
+  edits, deletions and other protocol messages, poll votes, other calls, empty messages, messages sent by
   this service, and anything older than the moment the device was linked (no history import; the
   small first sync WhatsApp sends is used only for contact names and LID ↔ phone mappings).
   Messages that arrived while the service was down are delivered by WhatsApp on reconnect and are posted then.

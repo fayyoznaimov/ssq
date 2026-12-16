@@ -15,6 +15,12 @@ export type PageHeadLink = {
     label: string;
     /** tel:, mailto:, https://t.me/… — without one the item is plain text (the next task) */
     href?: string;
+    /** a page of the CRM (opened without a reload): «Сделка» of a company */
+    to?: string;
+    /** a window of the page opened with these data (useModal): «Задача» of a company */
+    modal?: { id: string; data?: Record<string, any> };
+    /** only the icon below 2xl (the words are its tooltip): an action next to the phone and the e-mail */
+    compact?: boolean;
     /** opens in a new tab (a messenger) */
     external?: boolean;
     title?: string;
@@ -27,8 +33,8 @@ export type PageHeadBadge = {
     text: string;
     icon?: string;
     title?: string;
-    /** danger: red («клиент ждёт ответа»); default: muted */
-    tone?: "danger" | "muted";
+    /** danger: red («клиент ждёт ответа»); warning: amber («нет следующего шага»); default: muted */
+    tone?: "danger" | "warning" | "muted";
 };
 
 export type PageHead = {

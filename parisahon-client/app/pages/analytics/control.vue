@@ -1,7 +1,9 @@
 <script setup lang="ts">
-import DatePicker from '@vuepic/vue-datepicker';
 import moment from 'moment';
+import PeriodPicker from '~/components/analytics/PeriodPicker.vue';
+import ExportButton from '~/components/analytics/ExportButton.vue';
 import BaseTable from '~/components/common/BaseTable.vue';
+import { countOf } from '~/utils/format';
 import { type Column } from '~/components/common/types';
 import AiInboundSection from '~/components/ai-insights/InboundSection.vue';
 import AiQualitySection from '~/components/ai-insights/QualitySection.vue';
@@ -36,7 +38,10 @@ interface ControlAgent {
 interface ControlWaiting {
     deal_id: number;
     deal_label: string;
+    contact_id?: number | null;
     contact_name: string | null;
+    // the deals of this client waiting for an answer (one line per client; the longest wait is shown)
+    deals?: number;
     channel: string;
     text: string | null;
     agent_name: string | null;
@@ -61,33 +66,15 @@ interface ControlReport {
     waiting: ControlWaiting[];
 }
 
-const colorMode = useColorMode();
 const controlService = useService('/analytics/control', { auth: true });
 const { data: report, isLoading, run } = useAsync<ControlReport | null>(null);
 
-const dateRange = ref([moment().startOf('month').format('YYYY-MM-DD'), moment().format('YYYY-MM-DD')]);
+// the period of every report (?from&to, kept between the reports); this one has no «за всё время»:
+// a whole history of messages is not a control, so «all» falls back to the current month
+const { period } = useReportPeriod('month');
+const dateRange = computed<[string, string]>(() => period.value ?? [moment().startOf('month').format('YYYY-MM-DD'), moment().format('YYYY-MM-DD')]);
 const sla = ref(15);
 const SLA_OPTIONS = [5, 15, 30, 60];
-
-const presetDates = ref([
-    { label: 'За сегодня', value: [moment().startOf('day'), moment().startOf('day')] },
-    { label: 'За вчера', value: [moment().subtract(1, 'day').startOf('day'), moment().subtract(1, 'day').startOf('day')] },
-    { label: 'За эту неделю', value: [moment().startOf('week'), moment().endOf('week')] },
-    { label: 'За этот месяц', value: [moment().startOf('month'), moment().endOf('month')] },
-    { label: 'За прошлый месяц', value: [moment().subtract(1, 'month').startOf('month'), moment().subtract(1, 'month').endOf('month')] },
-    { label: 'За этот год', value: [moment().startOf('year'), moment().endOf('year')] },
-]);
-
-function formatRange(dates: Date[]) {
-    const fromStr = moment(dates[0]).format('YYYY-MM-DD');
-    const toStr = moment(dates[1]).format('YYYY-MM-DD');
-    for (const preset of presetDates.value) {
-        if (preset.value[0].format('YYYY-MM-DD') === fromStr && preset.value[1].format('YYYY-MM-DD') === toStr) {
-            return preset.label;
-        }
-    }
-    return `${fromStr} - ${toStr}`;
-}
 
 function fetchReport() {
     run(controlService.find({
@@ -157,26 +144,9 @@ const lateWarning = computed(() => (report.value?.summary.in_sla_share ?? 100) <
 <template>
     <div class="flex flex-col gap-8">
         <div class="flex flex-wrap items-center gap-4">
-            <h1 class="text-xl">Контроль менеджеров</h1>
-            <div class="max-w-xs w-full shrink-0">
-                <DatePicker
-                    v-model="dateRange"
-                    :format="formatRange"
-                    range
-                    text-input
-                    vertical
-                    :preset-dates="presetDates"
-                    auto-apply
-                    :enable-time-picker="false"
-                    model-type="yyyy-MM-dd"
-                    :teleport="true"
-                    :dark="colorMode.value === 'dark'"
-                >
-                    <template #dp-input="{ onInput, value, onBlur, onPaste }">
-                        <BaseInput :value="value" @input="onInput" @blur="onBlur" @paste="onPaste" placeholder="Период" />
-                    </template>
-                </DatePicker>
-            </div>
+            <h1 class="text-xl text-muted-800 dark:text-white">Контроль менеджеров</h1>
+            <PeriodPicker :model-value="dateRange" :all-time="false" @update:model-value="(value) => (period = value)" />
+            <ExportButton name="Контроль менеджеров" :columns="columns" :rows="rows" :period="dateRange" />
             <BaseButtonGroup>
                 <BaseButton
                     v-for="minutes of SLA_OPTIONS"
@@ -222,7 +192,7 @@ const lateWarning = computed(() => (report.value?.summary.in_sla_share ?? 100) <
                 >
                     {{ report?.summary.waiting_now ?? '—' }}
                 </span>
-                <span class="text-sm text-muted-500 dark:text-muted-400">клиент написал последним дольше {{ report?.norm.waiting_hours ?? 2 }} ч назад, за любой период</span>
+                <span class="text-sm text-muted-500 dark:text-muted-400">клиентов: написали последними дольше {{ report?.norm.waiting_hours ?? 2 }} ч назад, за любой период</span>
             </BaseCard>
         </div>
 
@@ -260,12 +230,16 @@ const lateWarning = computed(() => (report.value?.summary.in_sla_share ?? 100) <
             <ul class="flex flex-col divide-y divide-muted-200 dark:divide-muted-700">
                 <li
                     v-for="item of report?.waiting ?? []"
-                    :key="`${item.deal_id}-${item.asked_at}`"
+                    :key="item.contact_id ? `c${item.contact_id}` : `d${item.deal_id}`"
                     class="flex flex-wrap items-center justify-between gap-3 py-3"
+                    data-waiting-client
                 >
                     <div class="flex min-w-0 flex-col gap-1">
                         <NuxtLink :to="`/deals/${item.deal_id}`" class="font-medium text-primary-600 hover:underline dark:text-primary-200">
                             {{ item.contact_name || item.deal_label }} · {{ CHANNELS[item.channel] ?? item.channel }}
+                            <span v-if="(item.deals ?? 1) > 1" class="ms-1 rounded bg-orange-100 px-1.5 text-xs font-semibold text-orange-700 dark:bg-orange-500/20 dark:text-orange-300" title="Сделок этого клиента без ответа">
+                                {{ countOf(item.deals ?? 0, 'сделка', 'сделки', 'сделок') }}
+                            </span>
                         </NuxtLink>
                         <span class="truncate text-sm text-muted-500 dark:text-muted-400">
                             «{{ item.text || 'вложение' }}» · {{ item.agent_name || 'без ответственного' }}

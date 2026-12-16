@@ -2,7 +2,7 @@
     <div class="flex flex-col gap-6 pb-20 sm:pb-0">
         <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <div>
-                <h1 class="text-xl">Цели по сделкам</h1>
+                <h1 class="text-xl text-muted-800 dark:text-white">Цели по сделкам</h1>
                 <p class="text-sm text-muted-500">
                     План продаж на месяц, квартал и год. Месячная цель сама подставляет квартал (×3) и год (×12), пока их не изменили вручную.
                     Цель группы делится поровну между её участниками; цели участников в сумме дают цель группы.

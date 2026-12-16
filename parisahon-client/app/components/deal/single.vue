@@ -962,6 +962,15 @@ watchEffect(() => {
     if (!toEmail.value && replyEmails.value.length) toEmail.value = replyEmails.value[0];
 });
 
+/** an open deal (not won / lost) whose open tasks are loaded and there are none */
+const noNextStep = computed(() => {
+    const s = summary.value;
+    if (!s || s.closed_at || s.stage?.kind === 'won' || s.stage?.kind === 'lost') return false;
+    const list = tasks.value as PaginatedResponse<Task> & { count?: number };
+    if (tasksLoading.value || list.count === undefined) return false;
+    return !(list.data ?? []).some((t) => !t.closed_at);
+});
+
 // ---------------------------------------------------------------- the head of the card: the toolbar of the layout
 // the name of the deal in the toolbar (the last crumb and the tab too; «Новая сделка» on /deals/new)
 useRecordTitle(computed(() => (route.params.id ? dealTitle.value : null)), 'Новая сделка');
@@ -998,13 +1007,23 @@ usePageHead(() => {
         subtitle: `№ ${s.display_id}`,
         stage: s.stage,
         stageNote: s.stage ? `на этапе ${daysText(s.days_in_stage)}` : undefined,
-        badges: s.waiting
-            ? [{
-                key: 'waiting', icon: 'ph:hourglass-medium', tone: 'danger' as const,
-                text: `клиент ждёт ответа ${waitText(s.waiting.minutes)}`,
-                title: 'Последним написал клиент: ' + new Date(s.waiting.since).toLocaleString('ru-RU'),
-            }]
-            : [],
+        badges: [
+            ...(s.waiting
+                ? [{
+                    key: 'waiting', icon: 'ph:hourglass-medium', tone: 'danger' as const,
+                    text: `клиент ждёт ответа ${waitText(s.waiting.minutes)}`,
+                    title: 'Последним написал клиент: ' + new Date(s.waiting.since).toLocaleString('ru-RU'),
+                }]
+                : []),
+            // an open deal without an open task: its next step is not planned (Bitrix24 asks for one)
+            ...(noNextStep.value
+                ? [{
+                    key: 'no-task', icon: 'ph:calendar-x', tone: 'warning' as const,
+                    text: 'нет следующего шага',
+                    title: 'У сделки нет открытой задачи. Поставьте задачу во вкладке «Задачи» или в ленте.',
+                }]
+                : []),
+        ],
         links,
     };
 });

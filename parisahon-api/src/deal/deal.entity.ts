@@ -33,6 +33,8 @@ import { decimalText } from './decimal';
 @Index('IDX_deal_closed', { synchronize: false })
 @Index('IDX_deal_open_stage', { synchronize: false })
 @Index('IDX_deal_created_by', { synchronize: false })
+// the search by a part of the title (pg_trgm, GIN): migration 1795930100000-search-trgm
+@Index('IDX_deal_label_trgm', { synchronize: false })
 @Check('CHK_deal_budget', `"budget" >= 0`)
 @Entity()
 export class Deal {

@@ -1,11 +1,14 @@
 import {
+  Allow,
   IsArray,
   IsBoolean,
   IsEmail,
+  IsInt,
   IsNumber,
   IsOptional,
   IsString,
   Length,
+  ValidateIf,
   ValidateNested,
 } from 'class-validator';
 import { Type } from 'class-transformer';
@@ -24,7 +27,8 @@ export class CreateCompanyFillerDto implements ChildFiller {
 /**
  * A contact created together with its company. Before, `users` was typed as the User entity,
  * which has no validation decorators: an empty name, the e-mail "bad" and the phone "abc" went in.
- * Fields this class does not list (fillers, avatar ...) still pass: `whitelist` is off.
+ * Fields this class does not list still pass while `whitelist` is off (VALIDATION_WHITELIST, main.ts);
+ * `fillers` is declared so that it survives `whitelist` on (`role` is not: the service sets ctr_agent).
  */
 export class CompanyContactDto {
   @Trim()
@@ -43,6 +47,10 @@ export class CompanyContactDto {
   @IsString()
   @IsPhoneLike()
   phone?: string;
+
+  // the contact's own fields ({filler_id, value}); checked by FillerService against the definitions
+  @Allow()
+  fillers?: any[];
 
   [key: string]: any;
 }
@@ -81,4 +89,10 @@ export class CreateCompanyDto extends CompanyRequisitesDto {
   @Type(() => CompanyContactDto)
   @IsArray()
   users: CompanyContactDto[];
+
+  // «Ответственный»: a live employee; not sent — the author (an employee), null — nobody
+  @IsOptional()
+  @ValidateIf((o) => o.responsible_id !== null)
+  @IsInt()
+  responsible_id?: number | null;
 }

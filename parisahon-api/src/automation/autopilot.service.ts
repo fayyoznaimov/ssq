@@ -2,6 +2,7 @@ import { Injectable, Logger, OnApplicationBootstrap, OnApplicationShutdown } fro
 import { DataSource } from 'typeorm';
 import { ANSWER_TYPES, CHAT_TYPES, WorkSchedule, answerSql, clientMessageSql } from '../analytics/control.service';
 import { AUTO_NEXT_STEP, AUTO_REPLY, AutoTaskService } from './auto-task.service';
+import { CallBackService } from './call-back.service';
 import { CLOSING_STAGE_KINDS } from '../deal_stage/stage-kind';
 import { AuditJournal } from '../audit/audit-journal';
 
@@ -15,7 +16,12 @@ import { AuditJournal } from '../audit/audit-journal';
  *  2. A task «Авто: ответьте клиенту» (made by the «клиент ждёт ответа» process when the manager has
  *     no bot) closes itself as soon as the client gets an answer in the deal: a message, a letter or
  *     an outgoing call (answerSql, the same rule as «Контроль менеджеров»).
- * AUTOPILOT=0 turns everything off, AUTOPILOT_NEXT_STEP=0 only rule 1. Period: AUTOPILOT_SEC (600).
+ *  3. A client's missed call in a manager's Telegram / WhatsApp gives that manager the task «Авто: перезвонить:
+ *     <клиент>» (CallBackService, made when the call comes in); it closes itself once the client was called
+ *     back or written to — here, every period, for the answers that do not come through the messengers
+ *     (a recording of the phone, a letter, an SMS).
+ * AUTOPILOT=0 turns everything off, AUTOPILOT_NEXT_STEP=0 only rule 1, AUTO_MISSED_CALL_TASK=0 only rule 3.
+ * Period: AUTOPILOT_SEC (600).
  */
 @Injectable()
 export class AutopilotService implements OnApplicationBootstrap, OnApplicationShutdown {
@@ -26,6 +32,7 @@ export class AutopilotService implements OnApplicationBootstrap, OnApplicationSh
   constructor(
     private dataSource: DataSource,
     private autoTasks: AutoTaskService,
+    private callBack: CallBackService,
   ) {}
 
   onApplicationBootstrap() {
@@ -43,7 +50,12 @@ export class AutopilotService implements OnApplicationBootstrap, OnApplicationSh
     if (this.ticking) return { closed: 0, created: 0 };
     this.ticking = true;
     try {
-      const closed = await this.closeAnswered();
+      // also with AUTO_MISSED_CALL_TASK=0: it stops new call-back tasks, the open ones still close
+      const calledBack = await this.callBack.closeCalledBack().catch((error) => {
+        this.logger.warn(`autopilot: call-back tasks: ${(error as Error).message}`);
+        return 0;
+      });
+      const closed = (await this.closeAnswered()) + calledBack;
       const created = process.env.AUTOPILOT_NEXT_STEP === '0' ? 0 : await this.nextStep(now);
       if (closed || created) this.logger.log(`autopilot: ${created} task(s) created, ${closed} closed`);
       return { closed, created };

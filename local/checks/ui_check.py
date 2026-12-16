@@ -191,7 +191,7 @@ def shell_checks(report, dynamic):
 def column_checks():
     """«Колонки» of the lists (the owner, 2026-12: «нужно добавить функцию скрытия колонки»): BaseTable with
     `column-picker` has the button above the table on the lists; its menu has a checkbox per column, the name
-    is always shown, «Показать все». A choice kept in the browser (localStorage «<list>-hidden-columns») hides
+    is always shown, «Показать все». A choice kept in the browser (localStorage «<list>-columns-hidden») hides
     those columns from the table, the name cannot be hidden even when stored, an extra field of the company
     hides too; on a phone the cards still show the companies."""
     out = lambda name: os.path.join(ROOT, "local", "dev", "screens", "ui-columns", name)
@@ -221,7 +221,7 @@ def column_checks():
     filler = one("select id from filler where target = 'company' order by id limit 1")
     hidden = ["email", "deal_count", "name"] + ([f"filler-{filler}"] if filler else [])
     gone = 'thead th[data-col-id="email"], thead th[data-col-id="deal_count"]' + (f', thead th[data-col-id="filler-{filler}"]' if filler else "")
-    storage = json.dumps({"companies-hidden-columns": json.dumps(hidden)})
+    storage = json.dumps({"companies-columns-hidden": json.dumps(hidden)})
     rep, proc = screens(["/lists/companies"], SCREEN_STORAGE=storage, SCREEN_PROBE=gone, SCREEN_OUT=out("hidden"))
     rows = {r["size"]: r for r in rep or []}
     pc, phone = rows.get("pc") or {}, rows.get("phone") or {}

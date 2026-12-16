@@ -1,6 +1,17 @@
 <template>
     <div class="min-h-[calc(100vh-4rem)] w-full">
         <BasePlaceload class="h-2 w-full" v-show="tasksLoading" />
+        <!-- overdue tasks sit on their past days, out of this week's view: say how many and lead to them -->
+        <button
+            v-if="(counters?.overdue ?? 0) > 0"
+            type="button"
+            class="mb-2 inline-flex items-center gap-1.5 rounded-md bg-red-50 px-3 py-1.5 text-sm text-red-700 hover:underline dark:bg-red-500/15 dark:text-red-300"
+            data-calendar-overdue
+            @click="showOverdue"
+        >
+            <Icon name="ph:warning-circle" class="size-4" />
+            Просрочено: {{ counters?.overdue }} — показать списком
+        </button>
         <FullCalendar :options="calendarOptions" />
         <TaskModal @save="emits('fetchTasks')" id="TaskModal" />
         <TaskResultModal id="TaskResultModal" @saved="emits('fetchTasks')" />
@@ -25,11 +36,14 @@ import type { PaginatedResponse } from '~/types/generics';
 import type { Company, Group, User } from '~/types/user';
 import { confirmTaskPlan, isTaskPlanCancelled } from '~/components/task/taskPlan';
 import { taskSubject } from '~/components/task/taskText';
+import type { TaskCounters } from '~/components/task/taskDays';
 import { promiseResult } from '~/utils/result';
 
+// one of the three views of «Задачи» (the buttons Список / Канбан / Календарь say which): the same name and the
+// crumbs «Панель управления → Задачи», as the list and the board (it was «… → Задачи → Календарь»)
 definePageMeta({
     layout: 'account',
-    verbose: 'Календарь',
+    verbose: 'Задачи',
     subject: 'Task'
 });
 
@@ -41,7 +55,22 @@ const props = withDefaults(defineProps<{
     filters: TaskFilters;
     tasks: PaginatedResponse<Task>;
     tasksLoading: boolean;
-}>(), {});
+    counters?: TaskCounters | null;
+    statuses?: { label: string; value: string }[];
+}>(), { counters: null, statuses: () => [] });
+const route = useRoute();
+const router = useRouter();
+
+/** the list with the overdue tasks (the filters live in the shell, pages/tasks.vue) */
+function showOverdue() {
+    const filters = props.filters as Record<string, any>;
+    filters.day = '';
+    filters.status = props.statuses.find((s) => s.value === 'overdue') ?? { label: 'Просроченные', value: 'overdue' };
+    filters.currentPage = 1;
+    filters.fromDate = '';
+    filters.tillDate = '';
+    router.push({ path: '/tasks', query: route.query });
+}
 
 const taskModal = useModal('TaskModal');
 const taskResultModal = useModal('TaskResultModal');

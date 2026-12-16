@@ -101,6 +101,12 @@
                             {{ contact.company ? `Контакт перейдёт в «${contact.company.name}»` : "Контакт будет отвязан от компании" }}:
                             это попадёт в историю его сделок.
                         </p>
+                        <!-- who leads the contact: «Мои» of the lists and the rights go by it -->
+                        <ResponsibleSelect
+                            v-model="responsibleId"
+                            :current-name="(contact as any).responsible?.username"
+                            @update:model-value="responsibleTouched = true"
+                        />
                         <!-- the values of the extra fields; an empty one is hidden until «Ещё поля» (only hidden: its
                              inputs stay in the form). The fields are set up in Настройки → Поля карточек. -->
                         <ul
@@ -365,6 +371,7 @@
 
 <script lang="ts" setup>
 import { Can } from "@casl/vue";
+import ResponsibleSelect from "~/components/common/ResponsibleSelect.vue";
 
 import type BaseTabs from "~/components/base/BaseTabs.vue";
 import EventSchedulerSingle from "~/components/common/EventSchedulerSingle.vue";
@@ -617,8 +624,10 @@ async function onSubmit(e: Event) {
 
     // no company: null detaches the contact from its company (not sent at all would keep it)
     let promise;
-    if (id) promise = userService.patch(id, { username, phone, role, permissions, email, company_id: company?.id ?? null, fillers, fillers_create: fillersCreate }).exec();
-    else promise = userService.create({ username, phone, email, role, permissions, company_id: company?.id ?? null, fillers: fillersCreate }).exec();
+    // «Ответственный»: sent when changed (a new contact: always — the one chosen, by default the author)
+    const responsible = id ? (responsibleTouched.value ? { responsible_id: responsibleId.value } : {}) : { responsible_id: responsibleId.value };
+    if (id) promise = userService.patch(id, { username, phone, role, permissions, email, company_id: company?.id ?? null, fillers, fillers_create: fillersCreate, ...responsible }).exec();
+    else promise = userService.create({ username, phone, email, role, permissions, company_id: company?.id ?? null, fillers: fillersCreate, ...responsible }).exec();
 
     const result = await promiseResult(runWithId(promise, "save"));
     if (!result.ok) return toast.show({ message: result.error.message, type: "error", timeout: 3000 });
@@ -629,7 +638,22 @@ async function onSubmit(e: Event) {
         return navigateTo(created?.id ? `/lists/contacts/${created.id}` : "/lists/contacts", { replace: true });
     }
     await runContact(userService.get(String(id)).exec());
+    applyResponsible();
 }
+
+// «Ответственный» of the card: the manager who leads the contact
+const responsibleId = ref<number | null>(null);
+const responsibleTouched = ref(false);
+function applyResponsible() {
+    responsibleId.value = (contact.value as any)?.responsible?.id ?? null;
+    responsibleTouched.value = false;
+}
+// a new contact of a company is led by the company's manager until another one is picked
+watch(() => (contact.value as any)?.company?.id, () => {
+    if (contact.value.id || responsibleTouched.value) return;
+    const lead = (contact.value as any)?.company?.responsible_id;
+    if (lead) responsibleId.value = lead;
+});
 
 const deleteConfirmation = useModal("DeleteContactConfirmation");
 const mergeModal = useModal("MergeContactModal");
@@ -966,8 +990,16 @@ watch([fillers, contact], () => {
     }
 });
 
-onMounted(() => {
-    if (route.params.id !== "new") runContact(userService.get(route.params.id as string).exec());
+onMounted(async () => {
+    if (route.params.id !== "new") {
+        runFillers(fillersService.find({target: "user"}).exec());
+        runCompanies(companiesService.find().exec());
+        await runContact(userService.get(route.params.id as string).exec());
+        applyResponsible();
+        return;
+    }
+    // a new contact is led by the one who adds it (another employee can be picked)
+    responsibleId.value = currentUser.value && currentUser.value.role !== UserRole.CtrAgent ? currentUser.value.id : null;
     runFillers(fillersService.find({target: "user"}).exec());
     runCompanies(companiesService.find().exec());
 });

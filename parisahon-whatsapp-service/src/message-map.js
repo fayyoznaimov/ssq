@@ -3,7 +3,7 @@
 import {
   getContentType, normalizeMessageContent, jidDecode, jidNormalizedUser,
   isJidGroup, isJidStatusBroadcast, isJidBroadcast, isJidNewsletter, isLidUser, isPnUser,
-  isHostedPnUser, isHostedLidUser, isJidBot, isJidMetaAI,
+  isHostedPnUser, isHostedLidUser, isJidBot, isJidMetaAI, WAMessageStubType,
 } from '@whiskeysockets/baileys'
 
 /** Content types that are not a message of the conversation. */
@@ -140,6 +140,23 @@ export function describeMessage(msg) {
   return out
 }
 
+/**
+ * A client's 1:1 call that rang out unanswered: { reason: 'timeout', video }, else null.
+ * WhatsApp tells a linked device (this service) about calls with <call> stanzas only; Baileys turns
+ * <terminate reason="timeout"> into a message without content, messageStubType CALL_MISSED_VOICE /
+ * CALL_MISSED_VIDEO (CALL_MISSED_GROUP_* for a group call), key { remoteJid: the caller, id: the call id,
+ * fromMe: false } (Socket/messages-recv.js, ev.on('call')), also for a call that came while offline.
+ * Not seen as missed: a caller who hangs up before the timeout (a plain 'terminate', the same as the end of
+ * a call that was answered) and declined calls; the calls themselves (talked, outgoing) give no message.
+ */
+export function missedCallOf(msg) {
+  if (!msg || msg.message || msg.key?.fromMe) return null
+  const stub = Number(msg.messageStubType)
+  if (stub === WAMessageStubType.CALL_MISSED_VOICE) return { reason: 'timeout', video: false }
+  if (stub === WAMessageStubType.CALL_MISSED_VIDEO) return { reason: 'timeout', video: true }
+  return null
+}
+
 /** An edit of an earlier message (Baileys' normalizeMessageContent would unwrap it into a new-looking one). */
 function isEdit(message) {
   let m = message
@@ -167,6 +184,11 @@ export function reasonToSkip(msg, ctx = {}) {
   if (kind !== 'user') return `not a private chat (${kind})`
   if (ctx.selfUsers?.has(userOf(jid))) return 'chat with myself'
   if (ctx.ownIds?.has(key.id)) return 'sent by this service'
+  if (missedCallOf(msg)) {
+    // a missed call goes to the CRM (POST /whatsapp/incoming with `call`), unless it was before the session
+    const sec = timestampSec(msg.messageTimestamp)
+    return ctx.sinceSec && sec && sec < ctx.sinceSec ? 'before the session start' : null
+  }
   if (!msg.message) return msg.messageStubType ? 'service message' : 'empty'
   if (isEdit(msg.message)) return 'edit of an earlier message'
   const content = normalizeMessageContent(msg.message)
@@ -183,7 +205,7 @@ export function reasonToSkip(msg, ctx = {}) {
 /**
  * The other side of the chat: { wa_id, phone, name }.
  * helpers: { lidToPn(lidJid) -> Promise<pnJid|null>, contact(jid) -> {name, notify, verifiedName, phoneNumber, lid}|undefined,
- *            selfUsers: Set }
+ *            selfUsers: Set, callerPn: the caller's phone JID of a missed call (session-manager.js) }
  */
 export async function resolveChat(msg, helpers = {}) {
   const key = msg.key
@@ -193,7 +215,8 @@ export async function resolveChat(msg, helpers = {}) {
   if (!phone) {
     // LID-addressed chat: the phone number may come with the message, from the session's
     // LID <-> PN mapping or from the contacts WhatsApp synced for this account
-    const candidates = [key.remoteJidAlt, key.senderPn, key.participantPn]
+    // callerPn: the phone a <call> stanza names when the caller is LID-addressed (session-manager.js)
+    const candidates = [key.remoteJidAlt, key.senderPn, key.participantPn, helpers.callerPn]
     for (const alt of candidates) {
       if (alt && notSelf(alt) && phoneFromJid(alt)) { phone = phoneFromJid(alt); break }
     }
@@ -216,8 +239,8 @@ export async function resolveChat(msg, helpers = {}) {
   return { wa_id: waId, phone: phone || null, name: name ? String(name).trim() || null : null }
 }
 
-/** The body of POST /whatsapp/incoming. */
-export function buildPayload({ msg, agentId, agentPhone, chat, text, files }) {
+/** The body of POST /whatsapp/incoming; `call` (missedCallOf) makes it a missed call instead of a message. */
+export function buildPayload({ msg, agentId, agentPhone, chat, text, files, call }) {
   return {
     agent_id: Number(agentId),
     agent_phone: agentPhone || null,
@@ -227,5 +250,6 @@ export function buildPayload({ msg, agentId, agentPhone, chat, text, files }) {
     outgoing: Boolean(msg.key.fromMe),
     date: isoWithOffset(timestampSec(msg.messageTimestamp) || Math.floor(Date.now() / 1000)),
     files: files || [],
+    ...(call ? { call } : {}),
   }
 }

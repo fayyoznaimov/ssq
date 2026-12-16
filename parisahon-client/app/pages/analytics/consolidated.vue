@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { NuxtLink } from '#components';
 import AddonApexcharts from '~/components/tairo/AddonApexcharts.vue';
 import PeriodPicker from '~/components/analytics/PeriodPicker.vue';
 import type { ConsolidatedStats } from '~/types/stats';
@@ -16,8 +17,8 @@ useHead({
     title: 'Сводный отчет'
 });
 
-// all time unless chosen (here or in another report); the API needs both ends
-const { period: reportPeriod, bounds } = useReportPeriod('all');
+// the current month unless chosen (here or in another report; «за всё время» is in the picker); the API needs both ends
+const { period: reportPeriod, bounds } = useReportPeriod('month');
 const consolidatedService = useService('/analytics/consolidated-report', {auth: true});
 const {data: consolidated, isLoading: consolidatedLoading, run: runConsolidated} = useAsync<ConsolidatedStats>({
     graph: [],
@@ -172,7 +173,7 @@ const consolidatedByStages = computed(() => {
 const consolidatedByContacts = computed(() => {
     const companies = Number(consolidated.value.contacts.total_stats.total_company_count) || 0;
     const people = Number(consolidated.value.contacts.total_stats.total_ctr_agent_count) || 0;
-    const chart = donut(['Компании', 'Контакты'], [companies, people], 'Всего', () => companies + people);
+    const chart = donut(['Компании', 'Контакты'], [companies, people], 'Новых', () => companies + people);
     return { ...chart, options: { ...chart.options, legend: { show: true, position: 'bottom' } } };
 });
 
@@ -192,7 +193,7 @@ onMounted(fetchConsolidatedStats);
 <template>
     <div class="flex flex-col gap-6">
         <div class="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center sm:gap-4">
-            <h1 class="text-xl">Сводный отчет</h1>
+            <h1 class="text-xl text-muted-800 dark:text-white">Сводный отчет</h1>
             <PeriodPicker v-model="reportPeriod" />
         </div>
 
@@ -246,19 +247,25 @@ onMounted(fetchConsolidatedStats);
             <BaseHeading as="h3" size="md" weight="semibold" lead="tight" class="text-muted-800 dark:text-white">
                 Сделки по этапам и менеджерам
             </BaseHeading>
-            <p class="text-sm text-muted-500 -mt-2">Сделки активной воронки, созданные за период, — по этапу, на котором они сейчас.</p>
+            <p class="text-sm text-muted-500 dark:text-muted-400 -mt-2">Сделки, созданные за период, — по этапу, на котором они сейчас; сделки неактивных воронок — строкой «Другие воронки».</p>
             <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
                 <div class="min-w-0">
-                    <h3 class="text-xs uppercase text-gray-500 font-semibold dark:text-muted-300">Этапы продаж</h3>
+                    <h3 class="text-xs uppercase text-muted-500 font-semibold dark:text-muted-300">Этапы продаж</h3>
                     <ul class="flex flex-col gap-2 mt-4">
-                        <li v-for="stage of consolidated.deals.stage_stats" :key="stage.id">
-                            <NuxtLink :to="{name: 'deals', query: {stage_id: stage.id, stage_name: stage.name}}" class="flex items-center gap-3">
-                                <div class="text-2xl font-thin w-14 shrink-0 text-right">{{ share(stage.deal_count_in_stage, stageTotal) }}%</div>
+                        <li v-for="stage of consolidated.deals.stage_stats" :key="stage.id ?? 'other'">
+                            <!-- «Другие воронки»: deals of the period in a pipeline that is not active (no stage to open) -->
+                            <component
+                                :is="stage.id == null ? 'div' : NuxtLink"
+                                :to="stage.id == null ? undefined : {name: 'deals', query: {stage_id: stage.id, stage_name: stage.name}}"
+                                class="flex items-center gap-3"
+                                :title="stage.id == null ? 'Сделки периода в неактивных воронках или без этапа' : undefined"
+                            >
+                                <div class="text-2xl font-thin w-14 shrink-0 text-right text-muted-800 dark:text-white">{{ share(stage.deal_count_in_stage, stageTotal) }}%</div>
                                 <div class="flex flex-col border-l-2 border-muted-200 px-3 text-muted-600 text-sm dark:text-muted-200 min-w-0">
                                     <span class="break-words">{{ stage.name }}</span>
                                     <span>{{ countOf(Number(stage.deal_count_in_stage), 'сделка', 'сделки', 'сделок') }}, {{ formatSum(stage.total_budget_in_stage) }}</span>
                                 </div>
-                            </NuxtLink>
+                            </component>
                         </li>
                     </ul>
                 </div>
@@ -266,11 +273,11 @@ onMounted(fetchConsolidatedStats);
                     <AddonApexcharts v-bind="consolidatedByStages" />
                 </div>
                 <div class="min-w-0">
-                    <h3 class="text-xs uppercase text-gray-500 font-semibold dark:text-muted-300">Сделки по менеджерам</h3>
+                    <h3 class="text-xs uppercase text-muted-500 font-semibold dark:text-muted-300">Сделки по менеджерам</h3>
                     <ul class="flex flex-col gap-2 mt-4">
                         <li v-for="user of managerDeals" :key="user.id">
                             <NuxtLink :to="{name: 'deals', query: {user_id: user.id, username: user.username}}" class="flex items-center gap-3">
-                                <div class="text-2xl font-thin w-14 shrink-0 text-right">{{ share(user.deal_count, managerDealTotal) }}%</div>
+                                <div class="text-2xl font-thin w-14 shrink-0 text-right text-muted-800 dark:text-white">{{ share(user.deal_count, managerDealTotal) }}%</div>
                                 <div class="flex flex-col border-l-2 border-muted-200 px-3 text-muted-600 text-sm dark:text-muted-200 min-w-0">
                                     <span class="break-words">{{ user.username }}</span>
                                     <span>{{ countOf(Number(user.deal_count), 'сделка', 'сделки', 'сделок') }}, {{ formatSum(user.deal_budget) }}</span>
@@ -287,16 +294,17 @@ onMounted(fetchConsolidatedStats);
             <BaseHeading as="h3" size="md" weight="semibold" lead="tight" class="text-muted-800 dark:text-white">
                 Клиенты
             </BaseHeading>
+            <p class="text-sm text-muted-500 dark:text-muted-400 -mt-2">Новые компании и контакты, добавленные за период; по менеджерам — клиенты сделок периода.</p>
             <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
                 <div class="min-w-0 w-full">
                     <AddonApexcharts v-bind="consolidatedByContacts" />
                 </div>
                 <div class="min-w-0">
-                    <h3 class="text-xs uppercase text-gray-500 font-semibold dark:text-muted-300">Клиенты в сделках менеджеров</h3>
+                    <h3 class="text-xs uppercase text-muted-500 font-semibold dark:text-muted-300">Клиенты в сделках периода по менеджерам</h3>
                     <ul class="flex flex-col gap-2 mt-4">
                         <li v-for="manager of contactRows" :key="manager.id">
                             <NuxtLink :to="{name: 'lists-contacts', query: {user_id: manager.id, username: manager.username}}" class="flex items-center gap-3">
-                                <div class="text-2xl font-thin w-14 shrink-0 text-right">
+                                <div class="text-2xl font-thin w-14 shrink-0 text-right text-muted-800 dark:text-white">
                                     {{ share(Number(manager.company_count) + Number(manager.ctr_agent_count), contactTotal) }}%
                                 </div>
                                 <div class="flex flex-col border-l-2 border-muted-200 px-3 text-muted-600 text-sm dark:text-muted-200 min-w-0">
@@ -323,11 +331,11 @@ onMounted(fetchConsolidatedStats);
                     <AddonApexcharts v-bind="consolidatedByTasks" />
                 </div>
                 <div class="min-w-0">
-                    <h3 class="text-xs uppercase text-gray-500 font-semibold dark:text-muted-300">Задачи по типу</h3>
+                    <h3 class="text-xs uppercase text-muted-500 font-semibold dark:text-muted-300">Задачи по типу</h3>
                     <ul class="flex flex-col gap-2 mt-4">
                         <li v-for="type of consolidated.tasks.type_stats" :key="type.id ?? 'none'">
                             <NuxtLink :to="type.id == null ? {name: 'tasks'} : {name: 'tasks', query: {type_id: type.id, type_name: type.name}}" class="flex items-center gap-3">
-                                <div class="text-2xl font-thin w-14 shrink-0 text-right">{{ share(type.task_count, taskTotal) }}%</div>
+                                <div class="text-2xl font-thin w-14 shrink-0 text-right text-muted-800 dark:text-white">{{ share(type.task_count, taskTotal) }}%</div>
                                 <div class="flex flex-col border-l-2 border-muted-200 px-3 text-muted-600 text-sm dark:text-muted-200 min-w-0">
                                     <span class="break-words">{{ type.id == null ? 'Без типа' : type.name }}</span>
                                     <span>{{ countOf(Number(type.task_count), 'задача', 'задачи', 'задач') }}</span>
@@ -337,11 +345,11 @@ onMounted(fetchConsolidatedStats);
                     </ul>
                 </div>
                 <div class="min-w-0">
-                    <h3 class="text-xs uppercase text-gray-500 font-semibold dark:text-muted-300">Задачи по менеджерам</h3>
+                    <h3 class="text-xs uppercase text-muted-500 font-semibold dark:text-muted-300">Задачи по менеджерам</h3>
                     <ul class="flex flex-col gap-2 mt-4">
                         <li v-for="manager of consolidated.tasks.user_stats" :key="manager.id ?? 'none'">
                             <NuxtLink :to="manager.id == null ? {name: 'tasks'} : {name: 'tasks', query: {user_id: manager.id, username: manager.username}}" class="flex items-center gap-3">
-                                <div class="text-2xl font-thin w-14 shrink-0 text-right">{{ share(manager.task_count, taskTotal) }}%</div>
+                                <div class="text-2xl font-thin w-14 shrink-0 text-right text-muted-800 dark:text-white">{{ share(manager.task_count, taskTotal) }}%</div>
                                 <div class="flex flex-col border-l-2 border-muted-200 px-3 text-muted-600 text-sm dark:text-muted-200 min-w-0">
                                     <span class="break-words">{{ manager.id == null ? 'Без ответственного' : manager.username }}</span>
                                     <span>{{ countOf(Number(manager.task_count), 'задача', 'задачи', 'задач') }}</span>

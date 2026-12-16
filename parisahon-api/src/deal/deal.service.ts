@@ -2,6 +2,7 @@ import { Access } from '../auth/access';
 import {
   ForbiddenException,
   Injectable,
+  Logger,
   NotFoundException, BadRequestException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Deal } from './deal.entity';
@@ -48,6 +49,7 @@ import { AuthUser } from '../auth/auth.guard';
 import { DealAccess } from './deal-access';
 import { canonicalDecimal } from './decimal';
 import { AuditJournal } from '../audit/audit-journal';
+import { lastActivitySql, stuckAfterSql } from './deal-pulse';
 
 /**
  * Relations returned by GET /deals.
@@ -144,7 +146,45 @@ export class DealService {
     this.applyListOrder(listQb, query);
 
     // the order is set above: withPagination must not replace it
-    return this.helperService.withPagination(listQb, query, 't0', null, false, true);
+    const page = await this.helperService.withPagination(listQb, query, 't0', null, false, true);
+    await this.withPulse(page.data as unknown as Deal[]);
+    return page;
+  }
+
+  /**
+   * The next step and the pulse of the deals of a page (the list, the board), as the leaders' CRMs show
+   * them on a card:
+   *  - next_task_at: the deadline of the nearest open task; no_task — an open deal without one (no next step);
+   *  - last_activity_at: the newest history entry (a message, a call, a comment, a task, a stage);
+   *  - stuck_days: the days since then when the deal is «застряла» (the stage's stuck_days, DEAL_STUCK_DAYS
+   *    by default), otherwise null.
+   */
+  private async withPulse(deals: Deal[]): Promise<void> {
+    if (!deals?.length) return;
+    const rows: { id: number; next_task_at: Date | null; last_activity_at: Date; stuck_after: number | null; closed: boolean }[] =
+      await this.dataSource.query(
+        `SELECT d.id, (d.closed_at IS NOT NULL) AS closed,
+                (SELECT MIN(tk.end_time) FROM task tk WHERE tk.deal_id = d.id AND tk.closed_at IS NULL) AS next_task_at,
+                ${lastActivitySql('d')} AS last_activity_at,
+                ${stuckAfterSql('d', 's')} AS stuck_after
+           FROM deal d LEFT JOIN deal_stage s ON s.id = d.stage_id
+          WHERE d.id = ANY($1)`,
+        [deals.map((deal) => deal.id)],
+      );
+    const byId = new Map(rows.map((row) => [Number(row.id), row]));
+    const now = Date.now();
+    for (const deal of deals) {
+      const row = byId.get(Number(deal.id));
+      if (!row) continue;
+      const idle = Math.floor((now - new Date(row.last_activity_at).getTime()) / 86400000);
+      const after = row.stuck_after === null ? null : Number(row.stuck_after);
+      Object.assign(deal, {
+        next_task_at: row.next_task_at,
+        no_task: !row.closed && after !== null && !row.next_task_at,
+        last_activity_at: row.last_activity_at,
+        stuck_days: after && idle >= after ? idle : null,
+      });
+    }
   }
 
   /**
@@ -249,6 +289,7 @@ export class DealService {
           .where('t0.id IN (:...board_ids)', { board_ids: ids })
           .orderBy('t0.id', 'DESC')
           .getMany();
+        await this.withPulse(data);
       }
     }
 
@@ -338,6 +379,14 @@ export class DealService {
     const taskCondition = this.taskFilterCondition(query.tasks, params);
     if (taskCondition) {
       where.push(taskCondition);
+    }
+
+    // «Застрявшие»: open deals where nothing happened for the days of their stage (withPulse)
+    if (['true', '1'].includes(String(query.stuck ?? '').toLowerCase())) {
+      where.push(
+        `EXISTS (SELECT 1 FROM deal_stage ss WHERE ss.id = t0.stage_id AND ${stuckAfterSql('t0', 'ss')} > 0
+            AND ${lastActivitySql('t0')} < now() - make_interval(days => (${stuckAfterSql('t0', 'ss')})::int))`,
+      );
     }
 
     // Contacts linked to the deal: one contact has to satisfy all conditions
@@ -682,7 +731,10 @@ export class DealService {
       (SELECT COUNT(h2.id) FROM deal h2 WHERE h2.closed_at IS NULL AND NOT EXISTS(SELECT h3.id FROM task h3 WHERE h3.deal_id = h2.id AND h3.closed_at IS NULL) AND h2.id IN (SELECT "id" FROM main_query)) AS deals_without_tasks,
       (SELECT COUNT(DISTINCT h4.deal_id) FROM task h4 WHERE h4.deal_id IN (SELECT "id" FROM main_query) AND h4.closed_at IS NULL AND h4.end_time < ${now}) AS deals_with_overdue_tasks,
       (SELECT COUNT(h5.id) FROM deal h5 WHERE DATE_TRUNC('day', h5.created_at) = CURRENT_DATE AND h5.id IN (SELECT "id" FROM main_query)) AS new_deals_from_today,
-      (SELECT COUNT(h6.id) FROM deal h6 WHERE DATE_TRUNC('day', h6.created_at) >= CURRENT_DATE - INTERVAL '1 day' AND DATE_TRUNC('day', h6.created_at) < CURRENT_DATE AND h6.id IN (SELECT "id" FROM main_query)) AS new_deals_from_yesterday
+      (SELECT COUNT(h6.id) FROM deal h6 WHERE DATE_TRUNC('day', h6.created_at) >= CURRENT_DATE - INTERVAL '1 day' AND DATE_TRUNC('day', h6.created_at) < CURRENT_DATE AND h6.id IN (SELECT "id" FROM main_query)) AS new_deals_from_yesterday,
+      (SELECT COUNT(h7.id) FROM deal h7 JOIN deal_stage h7s ON h7s.id = h7.stage_id
+        WHERE h7.id IN (SELECT "id" FROM main_query) AND ${stuckAfterSql('h7', 'h7s')} > 0
+          AND ${lastActivitySql('h7')} < now() - make_interval(days => (${stuckAfterSql('h7', 'h7s')})::int)) AS stuck_deals
     `;
 
     return this.dataSource.query(finalQuery, [...params, new Date()]);
@@ -888,6 +940,7 @@ export class DealService {
       data.display_id,
     );
     await this.createDealStageRecord(savedDeal, savedDeal.stage, null, savedDeal.created_by ?? null);
+    await this.fillClientResponsible(savedDeal.agent?.id ?? null, company?.id ?? null, data.ctr_agent_ids);
 
     this.emitNecessaryEventsForDealCreation(savedDeal);
 
@@ -899,6 +952,32 @@ export class DealService {
     );
 
     return savedDeal;
+  }
+
+  /**
+   * A client without a «Ответственный» (made by a channel, or before the field existed) is led by the
+   * manager of its first deal: the company and the contacts of a new deal get the deal's responsible.
+   * Never changes a client that already has a live one.
+   */
+  private async fillClientResponsible(agentId: number | null, companyId: number | null, contactIds: number[]): Promise<void> {
+    if (!agentId) return;
+    // `t.responsible_id`, not a bare name: inside the subquery a bare `responsible_id` is the column of `r`
+    // ("user" has one too), and every new deal took the client over
+    const free = `(t.responsible_id IS NULL OR NOT EXISTS (SELECT 1 FROM "user" r WHERE r.id = t.responsible_id AND r.deleted_at IS NULL))`;
+    try {
+      if (companyId) {
+        await this.dataSource.query(`UPDATE company t SET responsible_id = $1 WHERE t.id = $2 AND ${free}`, [agentId, companyId]);
+      }
+      if (contactIds?.length) {
+        await this.dataSource.query(
+          `UPDATE "user" t SET responsible_id = $1 WHERE t.id = ANY($2) AND t.role = 'ctr_agent' AND ${free}`,
+          [agentId, contactIds],
+        );
+      }
+    } catch (error) {
+      // the deal is saved: the client's field is a convenience
+      new Logger(DealService.name).warn(`client responsible of a new deal: ${(error as Error)?.message ?? error}`);
+    }
   }
 
   private async createDealStageRecord(

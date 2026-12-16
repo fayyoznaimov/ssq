@@ -1,7 +1,7 @@
 <template>
     <div class="flex flex-col gap-6">
         <div>
-            <h1 class="text-xl">История событий</h1>
+            <h1 class="text-xl text-muted-800 dark:text-white">История событий</h1>
             <h2 class="text-sm text-muted-500 dark:text-muted-400">
                 Кто, когда и откуда что сделал в CRM: события сделок и все изменения данных — карточек, прав, настроек, входы
             </h2>

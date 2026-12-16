@@ -498,7 +498,7 @@ def main():
         manager_only_gets = [
             '/analytics/deals', '/analytics/calls', '/analytics/users', '/analytics/managers',
             '/analytics/consolidated-report', '/analytics/objectives', '/analytics/control',
-            '/analytics/objectives/results', '/logs', '/users/manager-statistics', '/companies/statistics',
+            '/analytics/objectives/results', '/analytics/overview', '/logs', '/users/manager-statistics', '/companies/statistics',
             '/desktop?from_date=2026-01-01&till_date=2026-12-31&my_stats=false',
             '/desktop?from_date=2026-01-01&till_date=2026-12-31',
         ]

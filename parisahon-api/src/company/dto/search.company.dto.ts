@@ -3,6 +3,7 @@ import {
   IsDateString, IsEnum,
   IsOptional,
   IsString,
+  Matches,
   MaxLength,
 } from 'class-validator';
 import { PaginationRequestDto } from '../../helper/dto/pagination.dto';
@@ -66,4 +67,15 @@ export class SearchCompanyDto extends PaginationRequestDto {
   @IsOptional()
   @IsEnum(CompareDealCountPeriod)
   compare_deal_count_period: CompareDealCountPeriod;
+
+  // who leads the client (the responsible of its latest open deal, else of its latest deal, as in the
+  // card): "me", "none" (nobody) or the id of a staff member
+  @IsOptional()
+  @Matches(/^(me|none|[1-9][0-9]{0,8})$/, { message: 'agent must be "me", "none" or a user id' })
+  agent?: string;
+
+  // no message, letter or call with the client for that many days (or never): 1–999
+  @IsOptional()
+  @Matches(/^[1-9][0-9]{0,2}$/, { message: 'no_contact_days must be a number of days from 1 to 999' })
+  no_contact_days?: string;
 }

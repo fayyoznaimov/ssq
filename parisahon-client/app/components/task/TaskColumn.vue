@@ -1,14 +1,12 @@
 <script setup lang="ts">
-import moment from 'moment';
 import Draggable from 'vuedraggable';
-import { countOf, formatDateTime, formatDay } from '~/utils/format';
 
 import type { Task } from '~/types/deal';
 
-import { confirmTaskPlan, isTaskPlanCancelled } from './taskPlan';
+import { dropDay, type TaskDay } from './taskDays';
 import { isTaskOverdue, overdueText, tasksCount, taskWhen } from './taskText';
 
-type TaskColumnType = 'overdue' | 'today' | 'tomorrow' | 'thisWeek' | 'nextWeek' | 'future';
+type TaskColumnType = 'overdue' | TaskDay;
 
 const props = withDefaults(defineProps<{
     tasks: Task[];
@@ -16,123 +14,118 @@ const props = withDefaults(defineProps<{
     divider?: string | string[];
     color?: string | string[];
     type: TaskColumnType;
+    // all the tasks of the column (the server counts them); the cards are its first pages
+    total?: number;
+    loadingMore?: boolean;
+    // a computer: a card is dragged to another column to change its deadline (a phone only taps, as before)
+    draggable?: boolean;
+    // a card of the board is being dragged, from this column (`source`), and lies over this column now (`over`)
+    dragging?: boolean;
+    source?: boolean;
+    over?: boolean;
 }>(), {
     divider: 'border-muted-300 dark:border-muted-600',
-    color: 'text-muted-900 dark:text-white'
+    color: 'text-muted-900 dark:text-white',
+    total: undefined,
+    loadingMore: false,
+    draggable: false,
+    dragging: false,
+    source: false,
+    over: false,
 });
 
-// after a drop the board reloads: the moved task gets its new dates, a failed move goes back
-const emit = defineEmits(['moved']);
+/**
+ * The board moves the card (pages/tasks/kanban.vue, POST /tasks/bulk): `drag-start` with the Sortable event (the
+ * card and its place), `drag-end`, `dropped` — a card of another column lies here now; `more` — the next page.
+ */
+const emit = defineEmits<{
+    (e: 'drag-start', event: { item: HTMLElement; oldIndex?: number }): void;
+    (e: 'drag-end'): void;
+    (e: 'dropped', task: Task): void;
+    (e: 'more'): void;
+}>();
+const count = computed(() => props.total ?? props.tasks.length);
 
-const taskService = useService('tasks', {auth: true});
-const toast = useToast('GlobalToast');
 const taskResultModal = useModal('TaskResultModal');
 const taskModal = useModal('TaskModal');
 
 const dragOptions = {
     animation: 200,
-    ghostClass: 'ghost',
+    ghostClass: 'task-ghost',
+    // the order of a column is the server's (by the time): a card is not sorted inside its own column
+    sort: false,
+    // a touch screen drags after a long press, so a swipe still scrolls
+    delay: 200,
+    delayOnTouchOnly: true,
 };
 
-/**
- * Only the times change. The deal goes first: an automatic task names its deal and the deal's
- * company, and the company sent first used to unlink the deal (the API now keeps the links anyway).
- */
-function createUpdatePayload(task: Partial<Task>) {
-    const payload: Record<string, any> = {
-        start_time: task.start_time,
-        end_time: task.end_time,
-        allDay: !!task.allDay,
-    };
-    if (task.label) payload.label = task.label;
-    if (task.type?.id) payload.type_id = task.type.id;
-    if (task.agent) payload.assign_to = { target: 'agent', id: task.agent.id };
-    else if (task.group) payload.assign_to = { target: 'group', id: task.group.id };
-    if (task.deal) payload.link_to = { target: 'deal', id: task.deal.id };
-    else if (task.ctr_agent) payload.link_to = { target: 'ctr_agent', id: task.ctr_agent.id };
-    else if (task.company) payload.link_to = { target: 'company', id: task.company.id };
-    return payload;
-}
+// a card goes to another column only, and only to one with a day (never «Просрочено»): checked while it is dragged
+const group = { name: 'tasks', pull: true, put: () => dropDay(props.type) !== null };
 
-/** The first day of a column the task is dropped into. */
-function targetDay(type: TaskColumnType) {
-    const today = moment().startOf('day');
-    switch (type) {
-        case 'tomorrow': return today.clone().add(1, 'day');
-        case 'thisWeek': {
-            // after tomorrow, still this week (Sunday at the latest)
-            const day = today.clone().add(2, 'day');
-            const sunday = today.clone().endOf('isoWeek').startOf('day');
-            return day.isAfter(sunday) ? sunday : day;
-        }
-        case 'nextWeek': return today.clone().add(1, 'week').startOf('isoWeek');
-        case 'future': return today.clone().add(2, 'week').startOf('isoWeek');
-        default: return today;
+// while a card is dragged: the day a drop here gives it (null: no drop here)
+const day = computed(() => (props.dragging && !props.source ? dropDay(props.type) : null));
+
+/** the drop highlight: where the card may go (dashed), the column under it (solid), the columns it may not go to */
+const listClass = computed(() => {
+    if (day.value) {
+        return props.over
+            ? 'outline outline-2 outline-offset-2 outline-primary-500 bg-primary-500/10'
+            : 'outline-dashed outline-2 outline-offset-2 outline-primary-400/70 bg-primary-500/5';
     }
-}
+    if (props.dragging && !props.source) return 'opacity-50';
+    return props.tasks.length ? '' : 'border border-dashed border-muted-300 dark:border-muted-700';
+});
 
-async function onChange(event: Record<string, any>) {
-    if (!event.added) return;
-    const task = event.added.element as Task;
-    const startAt = moment(task.start);
-    const endAt = moment(task.end);
-    const duration = Math.max(0, endAt.diff(startAt));
-    const day = targetDay(props.type);
-
-    // the same time of day on the new day, the same length; on "today" not in the past
-    let newStart = day.clone().hours(startAt.hours()).minutes(startAt.minutes()).seconds(0).milliseconds(0);
-    if (task.allDay) newStart = day.clone();
-    else if (props.type === 'today' && newStart.isBefore(moment())) newStart = moment().seconds(0).milliseconds(0);
-    const newEnd = task.allDay ? day.clone().endOf('day') : newStart.clone().add(duration, 'ms');
-
-    const payload = createUpdatePayload({
-        ...task,
-        start_time: newStart.toISOString(),
-        end_time: newEnd.toISOString(),
-    });
-
-    // a time in the past or next to another task of the deal: the API asks first (taskPlan.ts)
-    const result = await promiseResult(confirmTaskPlan((flags) => taskService.patch(task.id, {...payload, ...flags}).exec()));
-    if (!result.ok && !isTaskPlanCancelled(result.error)) toast.show({message: result.error.message, type: 'error', timeout: 5000});
-    emit('moved');
+function onChange(event: Record<string, any>) {
+    if (event.added) emit('dropped', event.added.element as Task);
 }
 
 function client(task: Task) {
     return task.deal?.company?.name || task.company?.name || task.ctr_agent?.company?.name || '';
 }
 
-/** «Встреча · завтра 10:00 · admin» */
-function meta(task: Task) {
-    const who = task.agent?.username || (task.group ? `группа ${task.group.name}` : '');
-    return [task.type?.name ?? 'Задача', taskWhen(task.start, task.allDay), who].filter(Boolean).join(' · ');
+function who(task: Task) {
+    return task.agent?.username || (task.group ? `группа ${task.group.name}` : '');
 }
 
 </script>
 <template>
-    <div class="flex flex-col">
+    <!-- data-drop-column: the board finds the column a dragged card lies over -->
+    <div class="flex flex-col" :data-drop-column="type">
         <div class="flex flex-col items-center justify-center pt-2 pb-1.5">
-            <h2 class="uppercase text-xs font-semibold text-center">{{ title }}</h2>
-            <span class="text-sm text-muted-700 dark:text-muted-400">{{ tasksCount(tasks.length) }}</span>
+            <h2 class="uppercase text-xs font-semibold text-center text-muted-800 dark:text-muted-100">{{ title }}</h2>
+            <!-- while a card is dragged, the day a drop here gives it -->
+            <span
+                v-if="day"
+                class="text-sm"
+                :class="over ? 'font-medium text-primary-600 dark:text-primary-400' : 'text-muted-500 dark:text-muted-400'"
+                data-drop-day
+            >Срок → {{ taskWhen(day, true) }}</span>
+            <span v-else class="text-sm text-muted-700 dark:text-muted-400">{{ tasksCount(count) }}</span>
         </div>
         <hr class="border-2" :class="divider">
         <!-- nothing is dropped into "overdue": a moved task gets a new date -->
-        <Draggable 
-            v-bind="dragOptions" 
-            item-key="id" 
-            :list="props.tasks" 
-            tag="ul" 
-            class="mt-2 flex flex-col gap-2"
-            :class="tasks.length ? 'min-h-[3rem]' : 'min-h-[3rem] rounded-md border border-dashed border-muted-300 dark:border-muted-700'"
-            :group="{name: 'tasks', pull: true, put: type !== 'overdue'}"
+        <Draggable
+            v-bind="dragOptions"
+            item-key="id"
+            :list="props.tasks"
+            tag="ul"
+            :disabled="!draggable"
+            :group="group"
+            class="mt-2 flex flex-col gap-2 min-h-[3rem] rounded-md transition-colors"
+            :class="listClass"
+            @start="emit('drag-start', $event)"
+            @end="emit('drag-end')"
             @change="onChange"
         >
             <template #item="{ element: task }: {element: Task, index: number}">
                 <li :key="task.id" class="relative">
-                    <!-- the text first, then the client and the deal, then type · time · who; ✓ closes it -->
+                    <!-- the text first, then the client and the deal, then type · deadline · who; ✓ closes it -->
                     <div
                         role="button"
                         tabindex="0"
-                        class="bg-muted-200 p-2 pe-9 dark:bg-muted-800 rounded-md w-full text-left cursor-move"
+                        class="bg-muted-200 p-2 pe-9 dark:bg-muted-800 rounded-md w-full text-left"
+                        :class="draggable ? 'cursor-move' : 'cursor-pointer'"
                         @click="taskModal.open(task)"
                         @keydown.enter="taskModal.open(task)"
                     >
@@ -140,8 +133,13 @@ function meta(task: Task) {
                         <p class="text-[13px] text-muted-600 dark:text-muted-300 truncate" v-if="task.ctr_agent"><span>{{ task.ctr_agent.username }}</span><span v-if="task.ctr_agent.company">, {{ task.ctr_agent.company.name }}</span></p>
                         <p class="text-[13px] text-muted-600 dark:text-muted-300 truncate" v-else-if="client(task)">{{ client(task) }}</p>
                         <NuxtLink v-if="task.deal" :to="'/deals/' + task.deal.id" class="block text-[13px] text-blue-600 dark:text-blue-400 underline truncate" @click.stop>{{ task.deal.label }}</NuxtLink>
+                        <!-- the deadline as the list shows it (taskWhen of the end): an overdue one red, with «просрочено на …» -->
                         <p class="text-xs mt-1 text-muted-500 dark:text-muted-400">
-                            <span :class="color">{{ meta(task) }}</span>
+                            <span :class="color">{{ task.type?.name ?? 'Задача' }} · <span
+                                :class="isTaskOverdue(task) ? 'text-red-600 dark:text-red-400 font-medium' : ''"
+                                title="Срок"
+                                data-task-deadline
+                            >{{ taskWhen(task.end, task.allDay) }}</span><template v-if="who(task)"> · {{ who(task) }}</template></span>
                         </p>
                         <span
                             v-if="isTaskOverdue(task)"
@@ -160,5 +158,16 @@ function meta(task: Task) {
                 </li>
             </template>
         </Draggable>
+        <div v-if="count > tasks.length" class="mt-2 flex flex-col items-center gap-1" data-column-more>
+            <span class="text-xs text-muted-500 dark:text-muted-400">Показано {{ tasks.length }} из {{ count }}</span>
+            <BaseButton size="sm" :loading="loadingMore" :disabled="loadingMore" @click="emit('more')">Показать ещё</BaseButton>
+        </div>
     </div>
 </template>
+
+<style scoped>
+/* the card being dragged, where it lands (Sortable's ghostClass: one class) */
+.task-ghost {
+    opacity: 0.5;
+}
+</style>

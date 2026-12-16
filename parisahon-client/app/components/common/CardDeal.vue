@@ -20,6 +20,7 @@
                 {{ item.agent?.username || 'Ответственный не выбран' }}
             </span>
         </div>
+        <DealPulse :deal="item" class="mt-1.5" />
     </BaseCard>
 </template>
 
@@ -28,6 +29,7 @@ import { formatDateTime, formatDay } from '~/utils/format';
 
 import Money from '~/components/common/Money.vue';
 import ClientParts, { isClientLabel } from '~/components/deal/ClientParts.vue';
+import DealPulse from '~/components/deal/DealPulse.vue';
 
 const props = defineProps<{item: Record<string, any>}>();
 const clientLabel = computed(() => isClientLabel(props.item));

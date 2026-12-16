@@ -1,5 +1,6 @@
 import { TriggerTypes } from '../trigger.entity';
 import {
+  Allow,
   ArrayMaxSize,
   IsArray,
   IsBoolean,
@@ -267,6 +268,8 @@ export class DealFilter {
   @Length(1, 255)
   field: string;
 
+  // a text, a number or a list (in / not_in), checked against the field by the trigger itself
+  @Allow()
   value: string;
 
   @IsBoolean()

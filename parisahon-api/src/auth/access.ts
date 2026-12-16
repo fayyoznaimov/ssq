@@ -189,15 +189,19 @@ export class Access {
     return this.scopedSql(this.scope('deal', action), `${alias}.agent_id`);
   }
 
-  /** Companies of `alias`: created by the user (group) or with a deal the user may see. */
+  /**
+   * Companies of `alias`: created by the user (group), led by the user (group) — «Ответственный», so a
+   * client handed to a manager is his — or with a deal the user may see.
+   */
   companySql(alias: string, action: Action = 'view'): { sql: string; params: Record<string, any> } {
     const scope = this.scope('company', action);
     if (scope === 'all' || scope === 'none') return this.scopedSql(scope, '');
     const creator = this.scopedSql(scope, `${alias}.created_by`);
+    const lead = this.scopedSql(scope, `${alias}.responsible_id`);
     const deals = this.scopedSql(scope, 'acx.agent_id');
     return {
-      sql: `(${creator.sql} OR EXISTS (SELECT 1 FROM deal acx WHERE acx.company_id = ${alias}.id AND acx.deleted_at IS NULL AND ${deals.sql}))`,
-      params: { ...creator.params, ...deals.params },
+      sql: `(${creator.sql} OR ${lead.sql} OR EXISTS (SELECT 1 FROM deal acx WHERE acx.company_id = ${alias}.id AND acx.deleted_at IS NULL AND ${deals.sql}))`,
+      params: { ...creator.params, ...lead.params, ...deals.params },
     };
   }
 
@@ -210,17 +214,21 @@ export class Access {
     const scope = this.scope('contact', action);
     if (scope === 'all' || scope === 'none') return this.scopedSql(scope, '');
     const creator = this.scopedSql(scope, `${alias}.created_by`);
+    const lead = this.scopedSql(scope, `${alias}.responsible_id`);
     const deals = this.scopedSql(scope, 'acu.agent_id');
     const companyCreator = this.scopedSql(scope, 'acco.created_by');
+    const companyLead = this.scopedSql(scope, 'acco.responsible_id');
     const companyDeals = this.scopedSql(scope, 'acud.agent_id');
     return {
-      sql: `(${creator.sql}
+      sql: `(${creator.sql} OR ${lead.sql}
         OR EXISTS (SELECT 1 FROM deal_user acdu JOIN deal acu ON acu.id = acdu."dealId"
                     WHERE acdu."userId" = ${alias}.id AND acu.deleted_at IS NULL AND ${deals.sql})
         OR EXISTS (SELECT 1 FROM company acco WHERE acco.id = ${alias}.company_id AND acco.deleted_at IS NULL
-                    AND (${companyCreator.sql} OR EXISTS (SELECT 1 FROM deal acud WHERE acud.company_id = acco.id
+                    AND (${companyCreator.sql} OR ${companyLead.sql} OR EXISTS (SELECT 1 FROM deal acud WHERE acud.company_id = acco.id
                          AND acud.deleted_at IS NULL AND ${companyDeals.sql}))))`,
-      params: { ...creator.params, ...deals.params, ...companyCreator.params, ...companyDeals.params },
+      params: {
+        ...creator.params, ...lead.params, ...deals.params, ...companyCreator.params, ...companyLead.params, ...companyDeals.params,
+      },
     };
   }
 

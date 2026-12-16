@@ -10,6 +10,7 @@ import {
   IsOptional,
   IsString,
   MaxLength,
+  Min,
   ValidateNested,
 } from 'class-validator';
 
@@ -83,6 +84,29 @@ export class IncomingFileDto {
   caption?: string;
 }
 
+/**
+ * A call instead of a message (Telegram: the chat's service message «звонок», WhatsApp: a call that rang out).
+ * `outgoing` of the message says who called; a call nobody talked in (no duration) that the client made is
+ * a missed call (messenger/messenger-call.service.ts).
+ */
+export class IncomingCallDto {
+  // why it ended: Telegram missed | busy (declined) | hangup | disconnect, WhatsApp timeout
+  @IsOptional()
+  @IsString()
+  @MaxLength(32)
+  reason?: string | null;
+
+  // seconds talked; null / 0 when nobody picked up
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  duration?: number | null;
+
+  @IsOptional()
+  @IsBoolean()
+  video?: boolean;
+}
+
 export class IncomingMessageDto {
   // CRM user whose Telegram account received / sent the message
   @IsInt()
@@ -137,4 +161,11 @@ export class IncomingMessageDto {
   @IsOptional()
   @IsInt()
   deal_id?: number;
+
+  // a call of the chat (the message is the chat's service message about it): recorded as NEW_TELEGRAM_CALL
+  @IsOptional()
+  @IsObject()
+  @ValidateNested()
+  @Type(() => IncomingCallDto)
+  call?: IncomingCallDto;
 }

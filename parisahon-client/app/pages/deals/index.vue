@@ -49,6 +49,13 @@
                                             С просроченными задачами 
                                         </label>
                                     </li>
+                                    <!-- Pipedrive's «rotting»: nothing happened in the deal longer than its stage allows -->
+                                    <li class="w-full">
+                                        <input type="radio" name="preset" :value="Preset.Stuck" v-model="preset" :id="'preset-' + Preset.Stuck" class="apperance-none opacity-0 h-0 absolute -z-10 peer" @change="onPresetSelect(close, $event)">
+                                        <label :for="'preset-' + Preset.Stuck" class="nui-button nui-button-medium nui-button-rounded nui-button-pastel dark:text-primary-200 hover:bg-primary-600/10 dark:hover:bg-primary-600/40 hover:text-primary-600 dark:peer-checked:bg-primary-600/40 dark:peer-checked:text-primary-200 peer-checked:bg-primary-600/10 peer-checked:text-primary-600 w-full justify-start">
+                                            Застрявшие
+                                        </label>
+                                    </li>
                                 </ul>
                             </section>
                             <form class="flex items-start flex-col gap-2 w-full px-2 overflow-hidden" @submit.prevent="applyFilters">
@@ -226,6 +233,8 @@
                         </div>
                     </template>
                 </TairoPopover>
+                <!-- «Мои фильтры»: the user's own named sets of these filters; one may open the list by default -->
+                <SavedViews page="deals" :current="savedViewState" @apply="applySavedView" />
             </div>
             <div class="flex flex-wrap items-center gap-4">
                 <Can I="delete" a="Deal">
@@ -284,6 +293,10 @@
                         <li class="flex flex-col">
                             <span class="text-sm">Просроченные</span>
                             <span class="text-rose-500 text-lg">{{ dealStats[0]?.deals_with_overdue_tasks }}</span>
+                        </li>
+                        <li v-if="dealStats[0]?.stuck_deals !== undefined" class="flex flex-col">
+                            <span class="text-sm">Застряли</span>
+                            <button type="button" class="text-left text-orange-600 text-lg hover:underline dark:text-orange-400" title="Показать застрявшие сделки" data-stat-stuck @click="showStuck">{{ dealStats[0]?.stuck_deals }}</button>
                         </li>
                         <li class="flex flex-col">
                             <span class="text-sm">Новых сегодня/вчера</span>
@@ -347,6 +360,7 @@
                 >
                     <template #label="{item}">
                         <span class="font-medium text-muted-900 hover:text-primary-600 hover:underline dark:text-white">{{ item.label || 'Сделка №' + (item.display_id ?? item.id) }}</span>
+                        <DealPulse :deal="item" class="mt-0.5" />
                     </template>
                     <template #client="{item}">
                         <ClientParts :deal="item" empty="—" class="block truncate text-sm" />
@@ -395,8 +409,10 @@ import DealActionsNav from '~/components/common/DealActionsNav.vue';
 import LostReasonModal from '~/components/history/LostReasonModal.vue';
 import PerPageSelect from '~/components/common/PerPageSelect.vue';
 import ProgressColumn from '~/components/common/ProgressColumn.vue';
+import SavedViews, { useDefaultSavedView } from '~/components/common/SavedViews.vue';
 import {type Column} from '~/components/common/types';
 import ClientParts from '~/components/deal/ClientParts.vue';
+import DealPulse from '~/components/deal/DealPulse.vue';
 import TairoPopover from '~/components/tairo/TairoPopover.vue';
 import {useAsync} from '~/composables/useAsync';
 import type { Deal,DealStats,Stage } from '~/types/deal';
@@ -419,7 +435,8 @@ enum Preset {
     All = 'all',
     Mine = 'mine',
     NoTask = 'no-task',
-    Overdue = 'overdue'
+    Overdue = 'overdue',
+    Stuck = 'stuck',
 } 
 
 type TaskFilter = {
@@ -451,6 +468,8 @@ type Filters = {
         fillers: (Filler & {value: string})[];
     };
     dealDateType: DealDateType;
+    // only the deals where nothing happened longer than their stage allows (GET /deals?stuck=true)
+    stuck?: boolean;
 }
 
 const dealActions = [
@@ -472,7 +491,7 @@ const perPage = ref(app.pagination.defaultPageSize);
 const currentPage = ref(route.query.page ? parseInt(route.query.page as string) : 1);
 const dateFilter = reactive({start: '', end: ''});
 const sortBy = ref<Record<string, any>>({id: -1});
-const preset = ref<Preset>(route.query.preset === Preset.NoTask ? Preset.NoTask : Preset.All);
+const preset = ref<Preset>(route.query.preset === Preset.NoTask ? Preset.NoTask : route.query.preset === Preset.Stuck ? Preset.Stuck : Preset.All);
 const shouldRevealStats = ref(false);
 
 const initialFilters: Filters = {
@@ -500,6 +519,7 @@ const filters = reactive<Filters>({
     ...(route.query.user_id && {agent: {id: Number(route.query.user_id), username: route.query.username} as User}),
     // links of the desktop: ?preset=no-task («Сделки без задач»), ?closed_from=..&closed_till=.. (won in a period)
     ...(route.query.preset === Preset.NoTask && {tasks: [{ id: 'no_task', name: 'Нет задач' }]}),
+    ...(route.query.preset === Preset.Stuck && {stuck: true}),
     ...(route.query.closed_from && route.query.closed_till && {
         dealDates: [String(route.query.closed_from), String(route.query.closed_till)],
         dealDateType: DealDateType.Closed,
@@ -746,6 +766,7 @@ function onAdd(added) {
 // they are shared with `initialFilters`, so re-assigning them would keep the typed values.
 function resetFilters() {
     filters.agent = undefined;
+    filters.stuck = false;
     filters.stages = [];
     filters.tasks = [];
     filters.dealDates = [];
@@ -775,9 +796,20 @@ function onPresetSelect(close: Function, e: Event) {
         case Preset.Overdue: {
             filters.tasks = [overdueTask];
         } break;
+        case Preset.Stuck: {
+            filters.stuck = true;
+        } break;
     }
 
     close();
+    applyFilters();
+}
+
+/** «Застряли» of the stats: the same as the preset */
+function showStuck() {
+    resetFilters();
+    preset.value = Preset.Stuck;
+    filters.stuck = true;
     applyFilters();
 }
 
@@ -787,6 +819,127 @@ function onlyDigits(key: 'budgetFrom' | 'budgetTill', e: Event) {
     const digits = target.value.replace(/\D/g, '');
     if (digits !== target.value) target.value = digits;
     filters[key] = digits;
+}
+
+/**
+ * «Мои фильтры» (SavedViews): the filters of the page as a set to save, only what is on and as plain JSON. Stages and
+ * the responsible keep their names (the boxes show them before the lists load), the task filters their ids, the
+ * values of the extra fields are by field id. applySavedView() puts such a set back; the two stay each other's mirror
+ * (the control marks the set whose state equals the page's).
+ */
+type DealsViewState = {
+    preset?: Preset;
+    q?: string;
+    stages?: { id: number; name?: string }[];
+    tasks?: string[];
+    agent?: { id: number; username?: string };
+    stuck?: boolean;
+    dealDates?: string[];
+    dealDateType?: DealDateType;
+    budgetFrom?: string;
+    budgetTill?: string;
+    dealFillers?: Record<string, string>;
+    ctrAgent?: { username?: string; dates?: string[]; fillers?: Record<string, string> };
+    company?: { name?: string; dates?: string[]; fillers?: Record<string, string> };
+};
+
+// a period of two days, else nothing
+const periodOf = (dates?: unknown): string[] | undefined =>
+    Array.isArray(dates) && dates.length === 2 && dates[0] && dates[1] ? [String(dates[0]), String(dates[1])] : undefined;
+const textOf = (value: unknown): string | undefined => (typeof value === 'string' && value.trim() ? value.trim() : undefined);
+const digitsOf = (value: unknown): string | undefined => String(value ?? '').replace(/\D/g, '') || undefined;
+
+function fillerValuesOf(items: (Filler & {value: string})[]): Record<string, string> | undefined {
+    const filled = items.filter((filler) => filler.value?.trim());
+    return filled.length ? Object.fromEntries(filled.map((filler) => [String(filler.id), filler.value.trim()])) : undefined;
+}
+
+function setFillerValues(items: (Filler & {value: string})[], values: unknown) {
+    const known = values && typeof values === 'object' ? values as Record<string, unknown> : {};
+    for (const filler of items) {
+        const value = known[String(filler.id)];
+        filler.value = typeof value === 'string' ? value : '';
+    }
+}
+
+function savedViewState(): DealsViewState {
+    const state: DealsViewState = {};
+    if (preset.value !== Preset.All) state.preset = preset.value;
+    const q = textOf(label.value);
+    if (q) state.q = q;
+    if (filters.stages.length) state.stages = filters.stages.map((stage) => ({ id: stage.id, name: stage.name }));
+    if (filters.tasks.length) state.tasks = filters.tasks.map((task) => task.id);
+    if (filters.agent?.id) state.agent = { id: filters.agent.id, username: filters.agent.username };
+    if (filters.stuck) state.stuck = true;
+    const dealDates = periodOf(filters.dealDates);
+    if (dealDates) {
+        state.dealDates = dealDates;
+        state.dealDateType = filters.dealDateType;
+    }
+    const budgetFrom = digitsOf(filters.budgetFrom);
+    const budgetTill = digitsOf(filters.budgetTill);
+    if (budgetFrom) state.budgetFrom = budgetFrom;
+    if (budgetTill) state.budgetTill = budgetTill;
+    const dealFillers = fillerValuesOf(filters.dealFillers);
+    if (dealFillers) state.dealFillers = dealFillers;
+
+    const ctrAgent = {
+        username: textOf(filters.ctrAgent.username),
+        dates: periodOf(filters.ctrAgent.dates),
+        fillers: fillerValuesOf(filters.ctrAgent.fillers),
+    };
+    if (ctrAgent.username || ctrAgent.dates || ctrAgent.fillers) state.ctrAgent = ctrAgent;
+    const company = {
+        name: textOf(filters.company.name),
+        dates: periodOf(filters.company.dates),
+        fillers: fillerValuesOf(filters.company.fillers),
+    };
+    if (company.name || company.dates || company.fillers) state.company = company;
+    return state;
+}
+
+// the search text a set put into the box: the set's own load covers it, the box's watcher does not load again
+let labelFromView = false;
+
+/** A set of «Мои фильтры» (or the default one on open): its filters on the page, the list from its first page. */
+function applySavedView(payload: Record<string, unknown>) {
+    const state = (payload ?? {}) as DealsViewState;
+    resetFilters();
+    preset.value = Object.values(Preset).includes(state.preset as Preset) ? state.preset as Preset : Preset.All;
+
+    // the loaded stages and staff when they are there (the boxes mark them), else the saved id and name
+    filters.stages = (Array.isArray(state.stages) ? state.stages : [])
+        .filter((stage) => Number.isInteger(stage?.id))
+        .map((stage) => stages.value.find((known) => known.id === stage.id) ?? ({ id: stage.id, name: stage.name } as Stage));
+    filters.tasks = (Array.isArray(state.tasks) ? state.tasks : [])
+        .map((id) => taskFilters.value.find((task) => task.id === id))
+        .filter((task): task is TaskFilter => !!task);
+    const agent = state.agent;
+    filters.agent = agent && Number.isInteger(agent.id)
+        ? employees.value.find((person) => person.id === agent.id) ?? ({ id: agent.id, username: agent.username } as User)
+        : undefined;
+    filters.stuck = state.stuck === true;
+    const dealDates = periodOf(state.dealDates);
+    if (dealDates) {
+        filters.dealDates = dealDates;
+        filters.dealDateType = state.dealDateType === DealDateType.Closed ? DealDateType.Closed : DealDateType.Created;
+    }
+    filters.budgetFrom = digitsOf(state.budgetFrom);
+    filters.budgetTill = digitsOf(state.budgetTill);
+    setFillerValues(filters.dealFillers, state.dealFillers);
+    filters.ctrAgent.username = textOf(state.ctrAgent?.username);
+    filters.ctrAgent.dates = periodOf(state.ctrAgent?.dates) ?? [];
+    setFillerValues(filters.ctrAgent.fillers, state.ctrAgent?.fillers);
+    filters.company.name = textOf(state.company?.name);
+    filters.company.dates = periodOf(state.company?.dates) ?? [];
+    setFillerValues(filters.company.fillers, state.company?.fillers);
+
+    const q = textOf(state.q) ?? '';
+    if (String(label.value ?? '') !== q) {
+        labelFromView = true;
+        label.value = q;
+    }
+    applyFilters();
 }
 
 // New filters always start from the first page
@@ -926,6 +1079,10 @@ function filterQuery(): Record<string, any> {
         query.tasks = filters.tasks.map((s) => s.id);
     }
 
+    if (filters.stuck) {
+        query.stuck = 'true';
+    }
+
     if (filters.dealDates?.length === 2) {
         if (filters.dealDateType === DealDateType.Created) {
             query.created_before = filters.dealDates[1];
@@ -1058,7 +1215,13 @@ watch([
     searchQ, 
     dateFilter, 
 ], fetchDeals);
-watch(label, searchByLabel);
+watch(label, () => {
+    if (labelFromView) {
+        labelFromView = false;
+        return;
+    }
+    searchByLabel();
+});
 
 watch(fillers, () => {
     const addFillers = (target: (Filler & {value: string})[], items?: Filler[]) => {
@@ -1086,15 +1249,38 @@ function onWheel(e: Event) {
     lastScroll = document.documentElement.scrollTop;
 }
 
-onMounted(() => {
-    fetchDeals();
+// «по умолчанию» of «Мои фильтры»: the list opens with the user's default set, unless the address brings filters
+// of its own (the links of the desktop and the reports)
+const loadDefaultView = useDefaultSavedView('deals');
+const ADDRESS_FILTERS = ['stage_id', 'user_id', 'preset', 'closed_from', 'closed_till'];
+const addressHasFilters = () => ADDRESS_FILTERS.some((key) => route.query[key] != null && route.query[key] !== '');
+let mounted = false;
+
+onMounted(async () => {
+    mounted = true;
+    const withDefault = !addressHasFilters();
+    if (!withDefault) fetchDeals();
     fetchStages();
     runUsers(userService.find({limit: 1000}).exec());
-    runFillers(fillerService.find().exec());
+    const fillersLoaded = runFillers(fillerService.find().exec());
     document.addEventListener('wheel', onWheel, {passive: true});
+    if (!withDefault) return;
+
+    // one small request before the first load (shared with the «Мои фильтры» control), so the list loads once
+    const view = await loadDefaultView();
+    if (!mounted) return;
+    if (!view) return fetchDeals();
+    const state = view.payload as DealsViewState;
+    // the values of extra fields are put into the fields' boxes: those come with the fields
+    if (state.dealFillers || state.ctrAgent?.fillers || state.company?.fillers) {
+        await fillersLoaded;
+        await nextTick(); // the watcher of `fillers` has made the boxes
+    }
+    if (mounted) applySavedView(view.payload);
 });
 
 onUnmounted(() => {
+    mounted = false;
     document.removeEventListener('wheel', onWheel);
 });
 </script>

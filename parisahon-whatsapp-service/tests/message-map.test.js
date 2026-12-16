@@ -1,7 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { getCallStatusFromNode, WAMessageStubType } from '@whiskeysockets/baileys'
 import {
-  buildPayload, chatKind, describeMessage, isoWithOffset, phoneFromJid, reasonToSkip, resolveChat,
+  buildPayload, chatKind, describeMessage, isoWithOffset, missedCallOf, phoneFromJid, reasonToSkip, resolveChat,
 } from '../src/message-map.js'
 import { waMessage } from './helpers.js'
 
@@ -120,6 +121,52 @@ test('filters: groups, status, broadcast, channels, reactions, protocol, edits, 
   assert.equal(skip({ message: { senderKeyDistributionMessage: {} } }), 'empty')
   assert.equal(skip({ message: { call: { callKey: Buffer.from('x') } } }), 'empty')
   assert.equal(skip({ jid: '13135550002@bot' }), 'not a private chat (bot)')
+})
+
+test('calls: Baileys tells «rang out unanswered» apart only by <terminate reason="timeout">', () => {
+  // what a linked device gets about a call: <call><offer|terminate|reject|accept ...></call>
+  const node = (tag, attrs = {}) => ({ tag, attrs: { 'call-id': 'C1', 'call-creator': '998907654321@s.whatsapp.net', ...attrs }, content: [] })
+  assert.equal(getCallStatusFromNode(node('offer')), 'offer')
+  assert.equal(getCallStatusFromNode(node('terminate', { reason: 'timeout' })), 'timeout')
+  // the caller gave up early, or the call was answered and ended: the same plain terminate
+  assert.equal(getCallStatusFromNode(node('terminate')), 'terminate')
+  assert.equal(getCallStatusFromNode(node('reject')), 'reject')
+  assert.equal(getCallStatusFromNode(node('accept')), 'accept')
+  // Baileys makes a message of 'timeout' only: no content, this stub type, the call id as the message id
+  assert.equal(typeof WAMessageStubType.CALL_MISSED_VOICE, 'number')
+  assert.equal(typeof WAMessageStubType.CALL_MISSED_VIDEO, 'number')
+})
+
+test('missed call: a 1:1 call that rang out goes to the CRM with `call`', async () => {
+  const missed = (o = {}) => waMessage({ id: 'CALLID0001', message: null, messageStubType: WAMessageStubType.CALL_MISSED_VOICE, ts: NOW - 30, ...o })
+  assert.deepEqual(missedCallOf(missed()), { reason: 'timeout', video: false })
+  assert.deepEqual(missedCallOf(missed({ messageStubType: WAMessageStubType.CALL_MISSED_VIDEO })), { reason: 'timeout', video: true })
+  assert.equal(missedCallOf(missed({ messageStubType: WAMessageStubType.CALL_MISSED_GROUP_VOICE })), null)
+  assert.equal(missedCallOf(missed({ fromMe: true })), null)
+  assert.equal(missedCallOf(waMessage({ message: { conversation: 'hi' } })), null)
+  assert.equal(missedCallOf(waMessage({ message: null, messageStubType: 2 })), null)
+
+  assert.equal(reasonToSkip(missed(), ctx), null)
+  assert.equal(reasonToSkip(missed({ ts: NOW - 7200 }), ctx), 'before the session start')
+  assert.equal(reasonToSkip(missed({ jid: '120363000000000000@g.us', messageStubType: WAMessageStubType.CALL_MISSED_GROUP_VOICE }), ctx), 'group')
+  assert.equal(reasonToSkip(missed({ messageStubType: WAMessageStubType.CALL_MISSED_GROUP_VIDEO }), ctx), 'service message')
+  assert.equal(reasonToSkip(missed({ jid: '998901234567@s.whatsapp.net' }), ctx), 'chat with myself')
+
+  const msg = missed()
+  const call = missedCallOf(msg)
+  const chat = await resolveChat(msg, { selfUsers: ctx.selfUsers })
+  const p = buildPayload({ msg, agentId: 5, agentPhone: '+998901234567', chat, text: '', files: [], call })
+  assert.deepEqual({ ...p, date: undefined }, {
+    agent_id: 5, agent_phone: '+998901234567', chat: { wa_id: '998907654321@s.whatsapp.net', phone: '+998907654321', name: 'Client Name', photo: null },
+    wa_message_id: 'CALLID0001', text: '', outgoing: false, date: undefined, files: [], call: { reason: 'timeout', video: false },
+  })
+  assert.equal(Date.parse(p.date), (NOW - 30) * 1000)
+  // a message has no `call` key at all
+  assert.equal('call' in buildPayload({ msg, agentId: 5, chat, text: 'x', files: [] }), false)
+  // a caller addressed by LID: the phone from the <call> stanza (caller_pn)
+  const lid = missed({ jid: '207843005431853@lid' })
+  assert.equal((await resolveChat(lid, { selfUsers: ctx.selfUsers })).phone, null)
+  assert.equal((await resolveChat(lid, { selfUsers: ctx.selfUsers, callerPn: '998935554433@s.whatsapp.net' })).phone, '+998935554433')
 })
 
 test('helpers: chat kinds, phones, dates', () => {
